@@ -1,0 +1,210 @@
+use std::borrow::Cow;
+
+use sudare_core::{
+    Affinity, HeadingLevel, MathKind, MathSpans, Node, NodeKind, Selection, Side, Snapshot,
+    SourcePoint, SourceRange,
+};
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum TextStyle {
+    Prose,
+    Source,
+    Heading(HeadingLevel),
+}
+
+pub(crate) struct Part {
+    pub span: SourceRange,
+    pub text: String,
+    pub kind: PartKind,
+    pub block: bool,
+}
+
+pub(crate) enum PartKind {
+    Text(TextStyle),
+    Math {
+        spans: MathSpans,
+        body: String,
+    },
+}
+
+pub(crate) fn contains(span: SourceRange, point: SourcePoint) -> bool {
+    (span.start < point.byte && point.byte < span.end)
+        || (point.byte == span.start && point.affinity == Affinity::After)
+        || (point.byte == span.end && point.affinity == Affinity::Before)
+}
+
+fn active(span: SourceRange, selection: Selection) -> bool {
+    contains(span, selection.head) || contains(span, selection.anchor)
+}
+
+pub(crate) fn parts(snapshot: &Snapshot, selection: Selection, mixed: bool, math_preview: bool) -> Vec<Part> {
+    let source = snapshot.source();
+    let mut parts = Vec::new();
+    if !mixed {
+        push_text(
+            &mut parts, source, SourceRange::new(0, source.len()), TextStyle::Source, false,
+        );
+        return parts;
+    }
+
+    for node in snapshot.nodes() {
+        let opened = active(node.span, selection);
+        match node.kind {
+            NodeKind::Heading(level) if !opened => {
+                let title = node.heading_title().unwrap_or(node.span);
+                push_text(&mut parts, source, title, TextStyle::Heading(level), true);
+            }
+            NodeKind::Heading(_) => {
+                push_text(&mut parts, source, node.span, TextStyle::Source, true);
+            }
+            NodeKind::Math(kind) => {
+                let display = matches!(kind, MathKind::DisplayDollar | MathKind::Brackets);
+                if math_preview && !opened && node.math_has_supported_syntax() {
+                    if let Some(spans) = node.math_spans() {
+                        parts.push(Part {
+                            span: node.span,
+                            text: node.span.slice(source).unwrap().to_owned(),
+                            kind: PartKind::Math {
+                                spans,
+                                body: math_body(snapshot, spans.body).into_owned(),
+                            },
+                            block: display,
+                        });
+                        continue;
+                    }
+                }
+                push_text(&mut parts, source, node.span, TextStyle::Source, display);
+            }
+            NodeKind::Text | NodeKind::Trivia => {
+                push_text(&mut parts, source, node.span, TextStyle::Prose, false);
+            }
+            _ => push_text(&mut parts, source, node.span, TextStyle::Source, false),
+        }
+    }
+    parts
+}
+
+fn push_text(
+    parts: &mut Vec<Part>,
+    source: &str,
+    span: SourceRange,
+    style: TextStyle,
+    block: bool,
+) {
+    let text = span.slice(source).unwrap();
+    if !block {
+        if let Some(previous) = parts.last_mut() {
+            if !previous.block
+                && previous.span.end == span.start
+                && matches!(previous.kind, PartKind::Text(previous_style) if previous_style == style)
+            {
+                previous.text.push_str(text);
+                previous.span.end = span.end;
+                return;
+            }
+        }
+    }
+    parts.push(Part { span, text: text.to_owned(), kind: PartKind::Text(style), block });
+}
+
+fn math_body(snapshot: &Snapshot, body: SourceRange) -> Cow<'_, str> {
+    let source = snapshot.source();
+    let expansions = snapshot.expansions();
+    let first = expansions.partition_point(|expansion| expansion.invocation.start < body.start);
+    let mut relevant = expansions[first..]
+        .iter()
+        .take_while(|expansion| expansion.invocation.end <= body.end)
+        .peekable();
+    if relevant.peek().is_none() {
+        return Cow::Borrowed(body.slice(source).unwrap());
+    }
+
+    let mut result = String::new();
+    let mut cursor = body.start;
+    for expansion in relevant {
+        result.push_str(&source[cursor..expansion.invocation.start]);
+        for token in &expansion.tokens {
+            result.push_str(token.origin.slice(source).unwrap());
+            // Keep a control word from merging with letters in the next token.
+            if token.kind == sudare_core::TokenKind::ControlWord {
+                result.push(' ');
+            }
+        }
+        cursor = expansion.invocation.end;
+    }
+    result.push_str(&source[cursor..body.end]);
+    Cow::Owned(result)
+}
+
+pub(crate) fn math_step(
+    node: &Node,
+    selection: Selection,
+    forward: bool,
+    extend: bool,
+) -> Option<SourcePoint> {
+    if !node.math_has_supported_syntax() || active(node.span, selection) {
+        return None;
+    }
+    let spans = node.math_spans()?;
+    let (entry, exit) = if forward { (Side::Start, Side::End) } else { (Side::End, Side::Start) };
+    (selection.head.byte == spans.outside(entry).byte).then(|| {
+        if extend { spans.outside(exit) } else { spans.inside(entry) }
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn caret(byte: usize, affinity: Affinity) -> Selection {
+        let point = SourcePoint::new(byte, affinity);
+        Selection { head: point, anchor: point }
+    }
+
+    #[test]
+    fn heading_and_formula_open_with_their_original_spelling() {
+        let source = "\\subsection*[Short]{A heading}\r\nText \\(\\frac{1}{2}\\) after";
+        let snapshot = Snapshot::parse(source.into());
+        let closed = parts(&snapshot, caret(source.len(), Affinity::After), true, true);
+        assert_eq!(closed[0].text, "A heading");
+        let formula = closed.iter().find(|part| matches!(part.kind, PartKind::Math { .. })).unwrap();
+        assert_eq!(formula.text, "\\(\\frac{1}{2}\\)");
+        let opened = parts(&snapshot, caret(3, Affinity::After), true, true);
+        assert_eq!(opened[0].text, "\\subsection*[Short]{A heading}");
+
+        let opened = parts(&snapshot, caret(formula.span.start + 2, Affinity::After), true, true);
+        assert!(opened.iter().any(|part| {
+            matches!(part.kind, PartKind::Text(TextStyle::Source)) && part.text == formula.text
+        }));
+        let literal = parts(&snapshot, caret(0, Affinity::Before), false, true);
+        assert_eq!(literal[0].text, source);
+    }
+
+    #[test]
+    fn arrows_enter_the_body_and_shift_arrows_select_the_whole_formula() {
+        let snapshot = Snapshot::parse("a \\[x\\] b".into());
+        let node = snapshot.nodes().iter().find(|node| node.math_spans().is_some()).unwrap();
+        let spans = node.math_spans().unwrap();
+        for (forward, entry, exit) in [(true, Side::Start, Side::End), (false, Side::End, Side::Start)] {
+            let outside = spans.outside(entry);
+            let selection = caret(outside.byte, outside.affinity);
+            assert_eq!(math_step(node, selection, forward, false), Some(spans.inside(entry)));
+            assert_eq!(math_step(node, selection, forward, true), Some(spans.outside(exit)));
+        }
+    }
+
+    #[test]
+    fn macros_feed_preview_but_unsupported_math_stays_source() {
+        let source = "\\newcommand{\\sq}[1]{#1^2}\n$\\sq{x}$ $\\unknown{x}$";
+        let snapshot = Snapshot::parse(source.into());
+        let parts = parts(&snapshot, caret(0, Affinity::Before), true, true);
+        assert!(parts.iter().any(|part| {
+            matches!(&part.kind, PartKind::Math { body, .. } if body == "x^2")
+                && part.text == "$\\sq{x}$"
+        }));
+        assert!(parts.iter().any(|part| {
+            matches!(part.kind, PartKind::Text(TextStyle::Source))
+                && part.text.contains("$\\unknown{x}$")
+        }));
+    }
+}
