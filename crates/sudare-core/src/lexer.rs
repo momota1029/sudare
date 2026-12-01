@@ -130,8 +130,14 @@ fn verbatim(input: &str, prefix: usize) -> (TokenKind, usize) {
     (TokenKind::UnclosedVerbatim, prefix + line_len(input))
 }
 
-fn environment_head(input: &str) -> &str {
-    input.trim_start_matches([' ', '\t', '\r', '\n'])
+fn environment_head(mut input: &str) -> &str {
+    loop {
+        input = input.trim_start_matches([' ', '\t', '\x0c', '\r', '\n']);
+        if !input.starts_with('%') {
+            return input;
+        }
+        input = &input[line_len(input)..];
+    }
 }
 
 fn raw_environment(input: &str, prefix: usize) -> Option<(TokenKind, usize)> {

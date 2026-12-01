@@ -235,3 +235,65 @@ fn deeply_nested_source_has_bounded_tree_depth() {
     let parsed = Snapshot::parse(source);
     assert_eq!(parsed.diagnostics()[0].kind, DiagnosticKind::NestingLimit);
 }
+
+
+#[test]
+fn verbatim_environment_with_commented_begin_keeps_the_suffix_visible() {
+    for name in ["verbatim", "verbatim*"] {
+        let source = format!("\\begin\t% comment\r\n\x0c% {{\n {{{name}}}\n{{\n\\end{{{name}}}\n$x$");
+        assert_lossless(&source);
+        let snapshot = Snapshot::parse(source.clone());
+        assert_eq!(snapshot.tokens()[0].kind, TokenKind::RawEnvironment);
+        assert!(snapshot.diagnostics().is_empty(), "{:?}", snapshot.diagnostics());
+        assert_eq!(snapshot.nodes().last().unwrap().span.slice(&source), Some("$x$"));
+        assert!(snapshot.nodes().last().unwrap().math_spans().is_some());
+    }
+}
+
+#[test]
+fn delimiter_spelling_survives_comments_and_opaque_arguments() {
+    for (expected, body, kind) in [
+        ("$x% $ ignored\r\n+y$", "x% $ ignored\r\n+y", MathKind::InlineDollar),
+        (r"$$\text{$} + \$$$", r"\text{$} + \$", MathKind::DisplayDollar),
+        (r"\(\text{\)} + x\)", r"\text{\)} + x", MathKind::Parentheses),
+        (r"\[\text{\]} + x\]", r"\text{\]} + x", MathKind::Brackets),
+    ] {
+        let source = format!("前 {expected} 後");
+        assert_lossless(&source);
+        let snapshot = Snapshot::parse(source.clone());
+        let math = snapshot.nodes().iter().find(|node| node.math_spans().is_some()).unwrap();
+        let spans = math.math_spans().unwrap();
+        assert_eq!(math.kind, NodeKind::Math(kind));
+        assert_eq!(spans.whole.slice(&source), Some(expected));
+        assert_eq!(spans.body.slice(&source), Some(body));
+    }
+}
+
+#[test]
+fn incomplete_constructs_keep_the_original_bytes() {
+    for (source, kind) in [
+        ("前 $x% no closing dollar\r\n", DiagnosticKind::UnclosedMath),
+        ("\\(x\\]", DiagnosticKind::UnclosedMath),
+        ("\\begin{equation}α\n", DiagnosticKind::UnclosedEnvironment),
+        ("\\verb|猫\r\n$y$", DiagnosticKind::UnclosedVerbatim),
+        ("\\section{見出し", DiagnosticKind::UnclosedGroup),
+    ] {
+        assert_lossless(source);
+        let snapshot = Snapshot::parse(source.into());
+        assert!(snapshot.diagnostics().iter().any(|diagnostic| diagnostic.kind == kind), "{source:?}");
+    }
+}
+
+#[test]
+fn very_deep_groups_remain_lossless() {
+    let closed = format!("{}x{} $y$", "{".repeat(100_000), "}".repeat(100_000));
+    let unterminated = format!("{}x\\verb|oops\r\n$x$", "{".repeat(100_000));
+    for (source, kind) in [
+        (closed, DiagnosticKind::NestingLimit),
+        (unterminated, DiagnosticKind::UnclosedGroup),
+    ] {
+        assert_lossless(&source);
+        let snapshot = Snapshot::parse(source);
+        assert!(snapshot.diagnostics().iter().any(|diagnostic| diagnostic.kind == kind));
+    }
+}
