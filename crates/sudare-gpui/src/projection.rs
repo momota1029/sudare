@@ -32,7 +32,7 @@ pub(crate) fn contains(span: SourceRange, point: SourcePoint) -> bool {
         || (point.byte == span.end && point.affinity == Affinity::Before)
 }
 
-fn active(span: SourceRange, selection: Selection) -> bool {
+pub(crate) fn active(span: SourceRange, selection: Selection) -> bool {
     contains(span, selection.head) || contains(span, selection.anchor)
 }
 
@@ -266,6 +266,43 @@ mod tests {
         }).collect();
         assert_eq!(bodies, [r"\alpha x+b+{c}+b", "a"]);
         assert!(bodies.iter().all(|body| ratex_parser::parse(body).is_ok()));
+    }
+
+    #[test]
+    fn replacement_letters_keep_the_preceding_control_word_separate() {
+        let source = r"\newcommand{\myletter}{x}$\alpha\myletter$";
+        let snapshot = Snapshot::parse(source.into());
+        let closed = parts(&snapshot, caret(0, Affinity::Before), true, true, None);
+        assert!(closed.iter().any(|part| {
+            matches!(&part.kind, PartKind::Math { body, .. } if body == r"\alpha x")
+        }));
+        let at = source.rfind("alpha").unwrap();
+        assert_eq!(
+            open_formula_body(&snapshot, caret(at, Affinity::After), None).as_deref(),
+            Some(r"\alpha x"),
+        );
+    }
+
+    #[test]
+    fn large_substituted_text_falls_back_to_formula_source() {
+        let template = "#1".repeat(512);
+        let argument = "x".repeat(4096);
+        let source = format!(r"\newcommand{{\repeatletter}}[1]{{{template}}}$\repeatletter{{{argument}}}$ $\repeatletter{{y}}$");
+        let snapshot = Snapshot::parse(source.clone());
+        assert_eq!(snapshot.expansions().len(), 2);
+        let closed = parts(&snapshot, caret(0, Affinity::Before), true, true, None);
+        let bodies: Vec<_> = closed.iter().filter_map(|part| match &part.kind {
+            PartKind::Math { body, .. } => Some(body.as_str()),
+            _ => None,
+        }).collect();
+        assert_eq!(bodies.iter().map(|body| body.len()).collect::<Vec<_>>(), [512]);
+        assert_eq!(bodies[0], "y".repeat(512));
+        let at = source.find('$').unwrap() + 1;
+        assert!(closed.iter().any(|part| {
+            matches!(part.kind, PartKind::Text(TextStyle::Source))
+                && part.text.contains(&argument)
+        }));
+        assert!(open_formula_body(&snapshot, caret(at, Affinity::After), None).is_none());
     }
 
     #[test]

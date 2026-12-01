@@ -147,12 +147,72 @@ fn randomized_utf8_edit_sequences_match_full_parse() {
         "", "\r", "\n", "\r\n", "日本語", "e\u{301}", "🦀", " ", "abc", "#", "#1", "^", "^^",
         "$", "$$", "\\(", "\\)", "\\", "%x", "[", "]", "{", "}", "*", "\\q", "\\begin",
         "\\end{verbatim}", "\\unknown", "\\section*", "\\verb|β|", "\\renewcommand{\\m}[1]{#1}",
-        "\\newcommand{\\n}{x}", "\\m{z}", PARAGRAPH,
+        "\\newcommand{\\n}{x}", "\\m{z}", PARAGRAPH, "🇯🇵", "👩🏽‍💻", "\u{301}",
+        "\\begin% c\r\n\x0c{verbatim*}\r\n{$\r\n\\end{verbatim*}",
+        "$\\renewcommand*\\m[2][0]{#2}\\m[{$}]{$} z$",
     ];
+    let padding = PARAGRAPH.repeat(24);
+    let comment = "% 日本語\r\n\x0c".repeat(180);
+    let template = "#1".repeat(512);
+    let argument = "é".repeat(1024);
     for seed in 1..=96 {
         let mut rng = Random(seed);
-        let mut host = format!("\\newcommand{{\\m}}[1]{{#1}}{}\n$\\m{{u}}$", PARAGRAPH.repeat(24));
-        let mut snapshot = Snapshot::parse(host.clone());
+        let (fixture, old, new) = match seed % 4 {
+            0 => (
+                format!("\\begin{comment}{{other}}\r\n{{$\r\n\\end{{verbatim}}\r\n$x$"),
+                "{other}",
+                "{verbatim}",
+            ),
+            1 => (
+                r"$\renewcommand{\m}[1][0]{y}\m[$] z$ tail $\m{u}$".to_owned(),
+                "[$]",
+                ["[{$}]", "[字]"][rng.below(2)],
+            ),
+            2 => (
+                format!("\\newcommand{{\\sudarelarge}}[1]{{{template}}}$\\sudarelarge{{{argument}!}}$"),
+                "!",
+                "",
+            ),
+            _ => (
+                "🇯🇵🇺 e\u{301}\r\n👩🏽‍💻 $x$".to_owned(),
+                "\u{301}\r\n👩🏽‍💻 $",
+                ["界\r\n👩‍🔬 $", "🇨🇦\ne\u{308} $"][rng.below(2)],
+            ),
+        };
+        let prefix = format!("\\newcommand{{\\m}}[1]{{#1}}{padding}");
+        let at = prefix.len() + fixture.find(old).unwrap();
+        let mut host = format!("{prefix}{fixture}\n{padding}$\\m{{u}}$");
+        let mut buffer = EditBuffer::new(host.clone());
+        let initial = edit(at, at + old.len(), new);
+        let event = buffer.apply(initial.clone()).unwrap().unwrap();
+        assert_eq!(event, initial);
+        event.apply_to(&mut host).unwrap();
+        assert_parses_as(buffer.snapshot(), &host);
+
+        // The expanded text is exactly 1 MiB after deleting the extra byte.
+        let large_formula = (seed % 4 == 2).then(|| prefix.len() + fixture.find('$').unwrap());
+        if let Some(start) = large_formula {
+            let full = Snapshot::parse(host.clone());
+            let input = buffer.snapshot().formula_input(start).unwrap();
+            let full_input = full.formula_input(start).unwrap();
+            assert_eq!(input.latex().len(), 1024 * 1024);
+            assert!(input.latex() == full_input.latex(), "renderer input for seed {seed}");
+            assert_eq!(input.origins(), full_input.origins());
+        }
+
+        let event = buffer.undo().unwrap();
+        assert_eq!(event, edit(at, at + new.len(), old));
+        event.apply_to(&mut host).unwrap();
+        assert_parses_as(buffer.snapshot(), &host);
+        if let Some(start) = large_formula {
+            assert!(buffer.snapshot().formula_input(start).is_none());
+            assert!(Snapshot::parse(host.clone()).formula_input(start).is_none());
+        }
+
+        let event = buffer.redo().unwrap();
+        assert_eq!(event, initial);
+        event.apply_to(&mut host).unwrap();
+        assert_parses_as(buffer.snapshot(), &host);
         for step in 0..96 {
             let boundaries: Vec<_> = host.char_indices().map(|(byte, _)| byte)
                 .chain(std::iter::once(host.len())).collect();
@@ -163,11 +223,20 @@ fn randomized_utf8_edit_sequences_match_full_parse() {
                 rng.below((boundaries.len() - start).min(8))
             };
             let change = edit(boundaries[start], boundaries[start + width], FRAGMENTS[rng.below(FRAGMENTS.len())]);
-            let changed = change.range.slice(&host) != Some(change.replacement.as_str());
-            let previous_revision = snapshot.revision();
-            change.apply_to(&mut host).unwrap();
-            snapshot.apply_edit(&change).unwrap();
+            let original = change.range.slice(&host).unwrap();
+            let changed = original != change.replacement;
+            let inverse = (changed && step % 12 == 0).then(|| {
+                let start = change.range.start;
+                edit(start, start + change.replacement.len(), original)
+            });
+            let previous_revision = buffer.snapshot().revision();
+            let actual = buffer.apply(change.clone()).unwrap();
+            assert_eq!(actual.as_ref(), changed.then_some(&change));
+            if let Some(event) = &actual {
+                event.apply_to(&mut host).unwrap();
+            }
 
+            let snapshot = buffer.snapshot();
             let full = Snapshot::parse(host.clone());
             let context = (seed, step, &change);
             assert_eq!(snapshot.source(), host, "{context:?}");
@@ -176,6 +245,17 @@ fn randomized_utf8_edit_sequences_match_full_parse() {
             assert!(snapshot.nodes() == full.nodes(), "nodes: {context:?}");
             assert!(snapshot.diagnostics() == full.diagnostics(), "diagnostics: {context:?}");
             assert!(snapshot.expansions() == full.expansions(), "expansions: {context:?}");
+
+            if let Some(inverse) = inverse {
+                let event = buffer.undo().unwrap();
+                assert_eq!(event, inverse);
+                event.apply_to(&mut host).unwrap();
+                assert_parses_as(buffer.snapshot(), &host);
+                let event = buffer.redo().unwrap();
+                assert_eq!(event, change);
+                event.apply_to(&mut host).unwrap();
+                assert_parses_as(buffer.snapshot(), &host);
+            }
         }
     }
 }
