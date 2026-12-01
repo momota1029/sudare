@@ -250,3 +250,76 @@ fn limits_obey_display_style_and_explicit_override() {
     assert!(height(r"\sum\limits_a^b", false) > height(r"\sum\nolimits_a^b", false));
     assert!(height(r"\int\limits_a^b", true) > height(r"\int_a^b", true));
 }
+
+#[test]
+fn stretchy_delimiters_enclose_content_and_preserve_selection() {
+    for (left, right) in [
+        ("(", ")"),
+        ("[", "]"),
+        (r"\{", r"\}"),
+        ("|", "|"),
+        (".", ")"),
+    ] {
+        for body in [
+            r"\frac{a}{b}",
+            r"\sqrt{\frac{a}{b}}",
+            r"\frac{\frac{a}{b}}{\frac{c}{d}}",
+            r"\sqrt{\sqrt{\sqrt{\frac{a}{b}}}}",
+        ] {
+            let src = format!(r"\left{left}{body}\right{right}");
+            let n = parse(&src).unwrap();
+            partition(&n, &src);
+            let b = layout(&n, true).unwrap();
+            boxes(&n, &b);
+            let d = &b.children[0];
+            let children: Vec<_> = d
+                .children
+                .iter()
+                .filter(|x| x.kind != Kind::Syntax)
+                .collect();
+            let body_box = children[1];
+            let distance = (body_box.ascent - 0.25).max(body_box.descent + 0.25);
+            let required = (distance * 1.802).max(2. * distance - 0.5);
+            for (index, visible) in [(0, left != "."), (2, true)] {
+                if visible {
+                    let delim = children[index];
+                    assert!(delim.rect.height + 1e-8 >= required, "{src}");
+                    assert!((delim.ascent - delim.descent - 0.5).abs() < 1e-8);
+                    let mut selection = Selection::hit(
+                        &b,
+                        delim.rect.x + delim.width / 2.,
+                        delim.rect.y + delim.rect.height / 2.,
+                    )
+                    .unwrap();
+                    assert_eq!(selection.range(&b), Some(delim.span));
+                    assert!(selection.grow(&b));
+                    assert_eq!(selection.range(&b), Some(d.span));
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn tall_radical_uses_extension_pieces_and_covers_body() {
+    let src = r"\sqrt{\sqrt{\sqrt{\frac{\frac{a}{b}}{\frac{c}{d}}}}}";
+    let n = parse(src).unwrap();
+    partition(&n, src);
+    let b = layout(&n, true).unwrap();
+    let root = &b.children[0];
+    assert!(root.primitives.iter().any(|p| matches!(
+        p,
+        Primitive::Glyph {
+            character: '\u{e000}',
+            ..
+        }
+    )));
+    let body = root
+        .children
+        .iter()
+        .find(|c| c.kind != Kind::Syntax)
+        .unwrap();
+    assert!(root.ascent > body.ascent);
+    assert!(root.descent >= body.descent);
+    boxes(&n, &b);
+}

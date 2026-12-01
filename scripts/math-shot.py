@@ -4,6 +4,7 @@ Usage: python3 scripts/math-shot.py /var/tmp/.../debug/math_compare OUTPUT_DIR
 Requires Xvfb, xdotool, ImageMagick import. Exit 77 means unavailable sockets.
 """
 import os
+import json
 from pathlib import Path
 import socket
 import subprocess
@@ -66,24 +67,25 @@ try:
         def shot(name):
             run("import", "-window", window, str(out / (name + ".png")))
         shot("comparison")
-        # Coordinates are relative to the client window; all captures use real input events.
-        run("xdotool", "mousemove", "--window", window, "445", "325", "click", "1")
-        time.sleep(.4)
-        shot("selection-atom")
-        run("xdotool", "key", "space")
-        time.sleep(.4)
-        shot("selection-numerator")
-        run("xdotool", "key", "space")
-        time.sleep(.4)
-        shot("selection-numerator-group")
-        run("xdotool", "key", "space")
-        time.sleep(.4)
-        shot("selection-fraction")
-        # Clear this independent widget before demonstrating the superscript.
-        run("xdotool", "mousemove", "--window", window, "800", "325", "click", "1")
-        run("xdotool", "mousemove", "--window", window, "454", "226", "click", "1")
-        time.sleep(.4)
-        shot("selection-superscript")
+        # Optional JSON: [{"x":445,"y":325,"names":["atom","body","group","fraction"]}].
+        # Each later name captures one real Space keypress. MATH_START selects
+        # a page of eight samples without changing their global row numbers.
+        checks = []
+        if len(sys.argv) > 3:
+            checks = json.loads(Path(sys.argv[3]).read_text())
+        elif env.get("MATH_START", "0") == "0":
+            checks = [
+                {"x": 445, "y": 325, "names": ["atom", "numerator", "numerator-group", "fraction"]},
+                {"x": 454, "y": 226, "names": ["superscript"]},
+            ]
+        for check in checks:
+            run("xdotool", "mousemove", "--window", window,
+                str(check["x"]), str(check["y"]), "click", "1")
+            for index, name in enumerate(check["names"]):
+                if index:
+                    run("xdotool", "key", "space")
+                time.sleep(.4)
+                shot("selection-" + name)
         print("Captured", window, "to", out)
 finally:
     if app is not None:

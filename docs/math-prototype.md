@@ -38,3 +38,19 @@ CARGO_TARGET_DIR=/var/tmp/sudare-math-build/target TMPDIR=/var/tmp/sudare-math-b
 Linux で linker 名が不足する場合は libxcb.so.1、libxkbcommon.so.0、libxkbcommon-x11.so.0 への .so alias を一時ディレクトリに作り、LIBRARY_PATH に渡す。撮影は Xvfb 3840×2160×24 / 96 DPI と Mesa lavapipe。ソケットが使えなければ exit 77。終了後は作成した private target/tmp/link ディレクトリを削除する。
 
 比較画面は固定幅・固定行高の実験用。15 の対応例と RaTeX/source fallback の各一例を並べる。通常エディタへの埋込み、IME、ドラッグ、アクセシビリティ、Windows 実機はこの試作の検証対象外。
+
+## 第2段階: 伸張 delimiter と根号
+
+\`left/right\` は内容の軸からの最大距離を使い、delimiterfactor=901、
+delimitershortfall=5pt で必要高を決める。現在の小字サイズから本文サイズ、
+Size1–4 を順に試し、それ以上は KaTeX の top/middle/bottom/repeat glyph を
+組み立てる。brace は middle の上下を同数反復する。根号も Size4 を越えると
+U+E001 / U+E000 / U+23B7 を組み立て、余剰高を本文上の clearance に配分する。
+継ぎ目は 0.008em 重ねる。各 piece の描画所有者は元の delimiter/root ノードで、
+新しいソース範囲は捏造しない。省略 delimiter の \`\\left.\` も範囲を保持する。
+
+設計参照: [KaTeX delimiter](https://github.com/KaTeX/KaTeX/blob/main/src/delimiter.ts)
+のサイズ列と factor/shortfall、
+[旧 glyph radical recipe](https://github.com/KaTeX/KaTeX/blob/v0.6.0/src/delimiter.js)。
+RaTeX の parser/layout は独自経路から呼び出さない。
+比較デモは \`MATH_START=0,8,16,...\` で8行ずつ撮影できる。

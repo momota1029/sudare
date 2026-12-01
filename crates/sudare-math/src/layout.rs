@@ -1,5 +1,6 @@
 use crate::{Class, Error, Kind, Node, SourceRange, Variant};
 use ratex_font::{FontId, get_char_metrics, get_global_metrics};
+mod stretch;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct Rect {
@@ -268,6 +269,20 @@ fn build(n: &Node, style: Style) -> Result<BoxNode, Error> {
         b.children.push(build(c, cs)?);
     }
     match n.kind {
+        Kind::Delimited => {
+            let body = semantic[1];
+            let height =
+                stretch::required(b.children[body].ascent, b.children[body].descent, style);
+            for i in [semantic[0], semantic[2]] {
+                if let Kind::Symbol(c, _) = n.children[i].kind {
+                    b.children[i] = stretch::delimiter(&n.children[i], c, height, style)?;
+                }
+            }
+            for &i in &semantic {
+                b.children[i].translate(b.width, 0.);
+                b.width += b.children[i].width;
+            }
+        }
         Kind::Fraction => {
             let a = semantic[0];
             let d = semantic[1];
@@ -293,17 +308,13 @@ fn build(n: &Node, style: Style) -> Result<BoxNode, Error> {
         Kind::Root => {
             let i = semantic[0];
             let h = b.children[i].ascent + b.children[i].descent;
-            let face = if h > 1.8 * s {
-                FontId::Size3Regular
-            } else if h > 1.2 * s {
-                FontId::Size2Regular
-            } else {
-                FontId::Size1Regular
-            };
-            // Fixed radical glyphs; no extensible assembly in this prototype.
-            let mut radical = glyph(n, '√', style, Some(face))?;
             let rule = m.sqrt_rule_thickness * s;
-            let top = -b.children[i].ascent - 0.12 * s - rule;
+            let phi = if style.display { m.x_height * s } else { rule };
+            let mut clearance = rule + phi / 4.;
+            let mut radical = stretch::delimiter(n, '√', h + clearance + rule, style)?;
+            // TeX distributes excess glyph height into the gap above the body.
+            clearance += (radical.rect.height - h - clearance - rule).max(0.) / 2.;
+            let top = -b.children[i].ascent - clearance - rule;
             let dy = top + radical.ascent;
             radical.translate(0., dy);
             let x = radical.width;
@@ -406,7 +417,7 @@ fn build(n: &Node, style: Style) -> Result<BoxNode, Error> {
             }
         }
     }
-    // Include geometry even when fixed delimiters/radicals are visibly too small.
+    // Every source-owned box includes its positioned children's geometry.
     for c in &b.children {
         b.ascent = b.ascent.max(-c.rect.y);
         b.descent = b.descent.max(c.rect.y + c.rect.height);

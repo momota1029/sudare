@@ -21,14 +21,24 @@ const SAMPLES: &[&str] = &[
     r"\left[\sqrt{\frac{a}{b}}\right]",
     r"\hat{x}+1",
     r"\unknown{y}",
+    r"\left\{\sqrt{\sqrt{\frac{\frac{a}{b}}{\frac{c}{d}}}}\right\}",
+    r"\sqrt{\sqrt{\sqrt{\frac{\frac{a}{b}}{\frac{c}{d}}}}}",
+    r"\left.\frac{a}{b}\right|",
 ];
 struct Compare {
     rows: Vec<(Entity<SelectableMath>, Entity<SelectableMath>)>,
+    start: usize,
 }
 impl Compare {
     fn new(cx: &mut Context<Self>) -> Self {
+        let start = std::env::var("MATH_START")
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(0);
         let rows = SAMPLES
             .iter()
+            .skip(start)
+            .take(8)
             .map(|source| {
                 (
                     cx.new(|cx| {
@@ -40,7 +50,7 @@ impl Compare {
                 )
             })
             .collect();
-        Self { rows }
+        Self { rows, start }
     }
 }
 impl Render for Compare {
@@ -59,12 +69,7 @@ impl Render for Compare {
                     .flex()
                     .h(px(34.))
                     .text_size(px(16.))
-                    .child(
-                        div()
-                            .w(px(420.))
-                            .pl_3()
-                            .child("Source (15 supported + fallback)"),
-                    )
+                    .child(div().w(px(420.)).pl_3().child("Source (numbered samples)"))
                     .child(
                         div()
                             .w(px(480.))
@@ -82,8 +87,8 @@ impl Render for Compare {
                     .border_color(rgb(0xdce2e7))
                     .child(div().w(px(420.)).p_3().text_size(px(14.)).child(format!(
                         "{:02}  {}",
-                        i + 1,
-                        SAMPLES[i]
+                        self.start + i + 1,
+                        SAMPLES[self.start + i]
                     )))
                     .child(div().w(px(480.)).child(own.clone()))
                     .child(
@@ -100,7 +105,7 @@ impl Render for Compare {
 }
 fn main() {
     application().run(|cx| {
-        let bounds = Bounds::centered(None, size(px(1380.), px(1920.)), cx);
+        let bounds = Bounds::centered(None, size(px(1380.), px(1100.)), cx);
         cx.open_window(
             WindowOptions {
                 window_bounds: Some(WindowBounds::Windowed(bounds)),
