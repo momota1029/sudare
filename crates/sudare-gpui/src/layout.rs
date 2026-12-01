@@ -3,7 +3,7 @@ use std::{cell::RefCell, rc::Rc};
 use gpui_kit::{
     App, AvailableSpace, Bounds, Element, ElementId, ElementInputHandler, Entity, GlobalElementId,
     InspectorElementId, IntoElement, LayoutId, Pixels, Point, ShapedLine, Size, Style, TextAlign,
-    TextRun, Window, fill, font, point, px, relative, rgb, size,
+    TextRun, Window, canvas, div, fill, font, point, prelude::*, px, relative, rgb, size,
 };
 use sudare_core::{Affinity, HeadingLevel, MathSpans, Selection, Side, SourcePoint, SourceRange};
 use unicode_segmentation::UnicodeSegmentation;
@@ -16,6 +16,33 @@ use crate::{
 
 const BODY_SIZE: f32 = 18.;
 const ROW_GAP: f32 = 5.;
+
+pub(crate) fn formula_preview(body: String) -> impl IntoElement {
+    div()
+        .flex()
+        .flex_none()
+        .h(px(54.))
+        .px_6()
+        .gap_4()
+        .items_center()
+        .bg(rgb(0xf5f0e8))
+        .border_t_1()
+        .border_color(rgb(0xe4dbd0))
+        .child(div().flex_none().text_sm().text_color(rgb(0x79401b)).child("Formula preview"))
+        .child(div().flex_1().size_full().overflow_hidden().child(
+            canvas(
+                move |_, window, _| {
+                    Formula::new(&body, 17., rgb(0x243952), false, window, &mut GlyphFonts::default())
+                },
+                |bounds, formula, window, cx| {
+                    if let Some(formula) = formula {
+                        let top = ((bounds.size.height - formula.size.height) / 2.).max(px(0.));
+                        formula.paint(bounds.origin + point(px(0.), top), window, cx);
+                    }
+                },
+            ).size_full(),
+        ))
+}
 
 pub(crate) struct DocumentElement {
     pub view: Entity<SudaRe>,

@@ -170,6 +170,34 @@ fn push_text(
     parts.push(Part { span, text: text.to_owned(), kind: PartKind::Text(style), block });
 }
 
+pub(crate) fn open_formula_body(
+    snapshot: &Snapshot,
+    selection: Selection,
+    pending: Option<(&Composition, &str)>,
+) -> Option<String> {
+    let original = snapshot.nodes().iter().find(|node| {
+        node.math_spans().is_some() && contains(node.span, selection.head)
+    })?;
+    let edited;
+    let (snapshot, node) = if let Some((mark, text)) = pending {
+        let body = original.math_spans()?.body;
+        let range = mark.source_range;
+        if range.start < body.start || range.end > body.end {
+            return None;
+        }
+        edited = Snapshot::parse(text.to_owned());
+        let node = edited.nodes().iter().find(|node| node.span.start == original.span.start)?;
+        (&edited, node)
+    } else {
+        (snapshot, original)
+    };
+    if !node.math_has_supported_syntax() {
+        return None;
+    }
+    let body = math_body(snapshot, node, node.math_spans()?.body);
+    (!body.trim().is_empty() && ratex_parser::parse(&body).is_ok()).then(|| body.into_owned())
+}
+
 fn math_body<'a>(snapshot: &'a Snapshot, node: &Node, body: SourceRange) -> Cow<'a, str> {
     fn collect_definitions<'a>(
         node: &Node,

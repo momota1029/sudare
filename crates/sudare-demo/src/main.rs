@@ -7,6 +7,12 @@ use sudare_gpui::{SourceEdit, SudaRe, SudaReOptions, ViewMode};
 
 const SAMPLE: &str = include_str!("sample.tex");
 
+#[derive(Clone, Copy)]
+enum ImeSample {
+    Heading,
+    Formula,
+}
+
 struct Demo {
     editor: Entity<SudaRe>,
     mirror: String,
@@ -17,7 +23,7 @@ struct Demo {
 }
 
 impl Demo {
-    fn new(window: &mut Window, cx: &mut Context<Self>, ime_sample: bool) -> Self {
+    fn new(window: &mut Window, cx: &mut Context<Self>, ime_sample: Option<ImeSample>) -> Self {
         let editor = cx.new(|cx| SudaRe::new(SAMPLE.into(), SudaReOptions::default(), cx));
         let edits = cx.subscribe(&editor, |demo: &mut Self, editor, edit: &SourceEdit, cx| {
             demo.edit_count += 1;
@@ -32,12 +38,15 @@ impl Demo {
         });
         let focus = editor.read(cx).focus_handle(cx);
         window.focus(&focus, cx);
-        if ime_sample {
-            let start = SAMPLE.find("Fractions").expect("synthetic heading");
-            let start = SAMPLE[..start].encode_utf16().count();
+        if let Some(sample) = ime_sample {
+            let (range_start, range_len, preedit, selected) = match sample {
+                ImeSample::Heading => (SAMPLE.find("Fractions").unwrap(), "Fractions".len(), "ぶんすう", 2..4),
+                ImeSample::Formula => (SAMPLE.find("{1}").unwrap() + 1, 1, "3", 1..1),
+            };
+            let start = SAMPLE[..range_start].encode_utf16().count();
             editor.update(cx, |view, cx| {
-                view.set_selected_text_range(start..start + "Fractions".len(), window, cx);
-                view.replace_and_mark_text_in_range(None, "ぶんすう", Some(2..4), window, cx);
+                view.set_selected_text_range(start..start + range_len, window, cx);
+                view.replace_and_mark_text_in_range(None, preedit, Some(selected), window, cx);
             });
         }
         Self {
@@ -118,7 +127,11 @@ impl Render for Demo {
 }
 
 fn main() {
-    let ime_sample = std::env::args().any(|arg| arg == "--ime-sample");
+    let ime_sample = std::env::args().find_map(|arg| match arg.as_str() {
+        "--ime-sample" => Some(ImeSample::Heading),
+        "--ime-formula-sample" => Some(ImeSample::Formula),
+        _ => None,
+    });
     application().run(move |cx| {
         let bounds = Bounds::centered(None, size(px(800.), px(575.)), cx);
         cx.open_window(

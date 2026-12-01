@@ -42,7 +42,7 @@ impl SudaRe {
         }
     }
 
-    fn input_text(&self) -> &str {
+    pub(crate) fn input_text(&self) -> &str {
         self.composition.as_ref().map_or(self.source(), |mark| &mark.text)
     }
 
@@ -477,6 +477,38 @@ mod tests {
                 view.replace_text_in_range(None, "", window, cx);
             }
         }).unwrap();
+    }
+
+    #[gpui::test]
+    fn formula_preview_tracks_preedit_and_implicit_commit(cx: &mut TestAppContext) {
+        use crate::projection::open_formula_body;
+
+        let source = r"See $\frac{1}{2}$.";
+        let editor = editor(cx, source);
+        let (events, _subscription) = edits(cx, editor);
+        let at = source.find('1').unwrap();
+        editor.update(cx, |view, window, cx| {
+            view.set_selected_text_range(at..at + 1, window, cx);
+            let body = |view: &SudaRe| {
+                open_formula_body(
+                    view.buffer.snapshot(),
+                    view.selection,
+                    view.composition.as_ref().map(|mark| (mark, view.input_text())),
+                )
+            };
+            assert_eq!(body(view).as_deref(), Some(r"\frac{1}{2}"));
+            view.replace_and_mark_text_in_range(None, "3", None, window, cx);
+            assert_eq!(body(view).as_deref(), Some(r"\frac{3}{2}"));
+            assert_eq!(view.source(), source);
+            view.replace_and_mark_text_in_range(None, r"\unknown", None, window, cx);
+            assert_eq!(body(view), None);
+            view.replace_text_in_range(None, "4", window, cx);
+            assert_eq!(body(view).as_deref(), Some(r"\frac{4}{2}"));
+        }).unwrap();
+        assert_eq!(*events.borrow(), [SourceEdit {
+            range: SourceRange::new(at, at + 1),
+            replacement: "4".into(),
+        }]);
     }
 
 }

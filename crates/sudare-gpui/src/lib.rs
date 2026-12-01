@@ -28,7 +28,7 @@ pub enum ViewMode {
 /// Controls formula drawing and wrapping in the document view.
 #[derive(Clone, Copy, Debug)]
 pub struct SudaReOptions {
-    /// Typeset supported formulas when neither selection endpoint is inside them.
+    /// Typeset supported formulas in mixed view, with a preview when editing one.
     pub math_preview: bool,
     /// Wrap text at the available width.
     pub wrap: bool,
@@ -377,9 +377,20 @@ impl Render for SudaRe {
                 view.cancel_composition(cx);
             }));
         }
-        div()
+        let preview = if self.mode == ViewMode::Mixed && self.options.math_preview {
+            projection::open_formula_body(
+                self.buffer.snapshot(),
+                self.selection,
+                self.composition.as_ref().map(|mark| (mark, self.input_text())),
+            )
+        } else {
+            None
+        };
+        let document = div()
             .id("sudare")
-            .size_full()
+            .flex_1()
+            .min_h_0()
+            .w_full()
             .overflow_scroll()
             .p_6()
             .bg(rgb(0xfffcf6))
@@ -394,6 +405,12 @@ impl Render for SudaRe {
                 view: cx.entity(),
                 parts: self.display_parts().into(),
                 wrap: self.options.wrap,
-            })
+            });
+        div()
+            .flex()
+            .flex_col()
+            .size_full()
+            .child(document)
+            .children(preview.map(layout::formula_preview))
     }
 }
