@@ -2,6 +2,7 @@
 
 mod cursor;
 mod edit;
+mod incremental;
 mod lexer;
 mod macros;
 mod parser;
@@ -26,7 +27,7 @@ impl Revision {
 }
 
 /// A source buffer and the syntax and diagnostics derived from it.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug)]
 pub struct Snapshot {
     source: String,
     revision: Revision,
@@ -34,19 +35,44 @@ pub struct Snapshot {
     nodes: Vec<Node>,
     diagnostics: Vec<Diagnostic>,
     expansions: Vec<MacroExpansion>,
+    definitions: Vec<parser::DefinitionSite>,
+    checkpoints: Vec<parser::Checkpoint>,
 }
+
+impl PartialEq for Snapshot {
+    fn eq(&self, other: &Self) -> bool {
+        // Checkpoint spacing depends on edit history.
+        self.source == other.source
+            && self.revision == other.revision
+            && self.tokens == other.tokens
+            && self.nodes == other.nodes
+            && self.diagnostics == other.diagnostics
+            && self.expansions == other.expansions
+    }
+}
+
+impl Eq for Snapshot {}
 
 impl Snapshot {
     pub fn parse(source: String) -> Self {
-        let tokens = lexer::lex(&source);
-        let (nodes, diagnostics, expansions) = parser::parse(&source, &tokens);
+        let lexed = lexer::lex(&source, 0, source.len(), 0);
+        let start = parser::Checkpoint::START;
+        let parsed = parser::parse(&source, &lexed, start, &[], &[], None).expect("full parse");
+        let mut diagnostics = parsed.diagnostics;
+        if let Some(diagnostic) = incremental::lexical_diagnostic(&lexed.tokens) {
+            diagnostics.insert(0, diagnostic);
+        }
+        let mut checkpoints = parsed.checkpoints;
+        checkpoints.insert(0, start);
         Self {
             source,
             revision: Revision::default(),
-            tokens,
-            nodes,
+            tokens: lexed.tokens,
+            nodes: parsed.nodes,
             diagnostics,
-            expansions,
+            expansions: parsed.expansions,
+            definitions: parsed.definitions,
+            checkpoints,
         }
     }
 

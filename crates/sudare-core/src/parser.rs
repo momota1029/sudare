@@ -1,4 +1,4 @@
-use std::cell::OnceCell;
+use std::{cell::{Cell, OnceCell}, ops::Range};
 
 use ratex_parser::{Mode, macro_expander::MacroExpander};
 
@@ -7,35 +7,120 @@ use crate::{
     SourceRange, Token, TokenKind,
 };
 
+use crate::lexer::Lexed;
 use crate::macros::{self, Definition, MacroExpansion, Scopes};
 
 const MAX_NESTING: usize = 64;
 const MACRO_ARGUMENTS: [Argument; 9] = [Argument::Required; 9];
 
+const CHECKPOINT_INTERVAL: usize = 128;
+
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct Checkpoint {
+    pub(crate) byte: usize,
+    pub(crate) lex_end: usize,
+    pub(crate) tokens: usize,
+    pub(crate) nodes: usize,
+    pub(crate) diagnostics: usize,
+    pub(crate) expansions: usize,
+    pub(crate) definitions: usize,
+    pub(crate) macro_budget: usize,
+}
+
+impl Checkpoint {
+    pub(crate) const START: Self = Self {
+        byte: 0,
+        lex_end: 0,
+        tokens: 0,
+        nodes: 0,
+        diagnostics: 0,
+        expansions: 0,
+        definitions: 0,
+        macro_budget: macros::DOCUMENT_TOKEN_BUDGET,
+    };
+}
+
+#[derive(Clone, Debug)]
+pub(crate) struct DefinitionSite {
+    pub(crate) name: SourceRange,
+    pub(crate) body: Range<usize>,
+    arity: usize,
+}
+
+pub(crate) struct Parsed {
+    pub(crate) nodes: Vec<Node>,
+    pub(crate) diagnostics: Vec<Diagnostic>,
+    pub(crate) expansions: Vec<MacroExpansion>,
+    pub(crate) definitions: Vec<DefinitionSite>,
+    pub(crate) checkpoints: Vec<Checkpoint>,
+}
+
+/// Parse from a top-level checkpoint. A trial cut has at least one real token
+/// after it and succeeds only if all prefix items finish without reading past it.
 pub(crate) fn parse(
     source: &str,
-    tokens: &[Token],
-) -> (Vec<Node>, Vec<Diagnostic>, Vec<MacroExpansion>) {
+    lexed: &Lexed,
+    start: Checkpoint,
+    prefix_tokens: &[Token],
+    definitions: &[DefinitionSite],
+    cut: Option<usize>,
+) -> Option<Parsed> {
+    let tokens = &lexed.tokens;
+    let mut scope = std::collections::HashMap::with_capacity(definitions.len());
+    for site in definitions {
+        scope.insert(
+            site.name.slice(source).expect("definition before restart"),
+            Definition { arity: site.arity, body: &prefix_tokens[site.body.clone()] },
+        );
+    }
     let mut parser = Parser {
         source,
         tokens,
         pairs: group_pairs(tokens.iter().map(|token| token.kind)),
-        scopes: vec![Default::default()],
+        scopes: vec![scope],
         renderer_names: OnceCell::new(),
         expansions: Vec::new(),
-        macro_budget: macros::DOCUMENT_TOKEN_BUDGET,
-        diagnostics: tokens
-            .last()
-            .filter(|token| token.kind == TokenKind::OpaqueTail)
-            .map(|token| Diagnostic {
-                span: token.span,
-                kind: DiagnosticKind::UnsafeSyntax,
-            })
-            .into_iter()
-            .collect(),
+        definitions: Vec::new(),
+        token_base: start.tokens,
+        macro_budget: start.macro_budget,
+        diagnostics: Vec::new(),
+        observed: Cell::new(0),
     };
-    let nodes = parser.nodes(0, tokens.len(), Context::default());
-    (nodes, parser.diagnostics, parser.expansions)
+    let mut nodes = Vec::new();
+    let mut checkpoints = Vec::new();
+    let mut index = 0;
+    let mut last_checkpoint = 0;
+    while index < cut.unwrap_or(tokens.len()) {
+        let (node, end) = parser.item(index, tokens.len(), Context::default());
+        nodes.push(node);
+        index = end;
+        if index < tokens.len()
+            && parser.observed.get() <= index
+            && (index - last_checkpoint >= CHECKPOINT_INTERVAL || cut == Some(index))
+        {
+            checkpoints.push(Checkpoint {
+                byte: tokens[index].span.start,
+                lex_end: lexed.frontier(index, tokens[index].span.start, start.lex_end),
+                tokens: start.tokens + index,
+                nodes: start.nodes + nodes.len(),
+                diagnostics: start.diagnostics + parser.diagnostics.len(),
+                expansions: start.expansions + parser.expansions.len(),
+                definitions: start.definitions + parser.definitions.len(),
+                macro_budget: parser.macro_budget,
+            });
+            last_checkpoint = index;
+        }
+    }
+    if cut.is_some_and(|cut| index != cut || last_checkpoint != cut) {
+        return None;
+    }
+    Some(Parsed {
+        nodes,
+        diagnostics: parser.diagnostics,
+        expansions: parser.expansions,
+        definitions: parser.definitions,
+        checkpoints,
+    })
 }
 
 /// Square brackets can nest, but brackets inside braces cannot close an outer option.
@@ -92,7 +177,11 @@ struct Parser<'a> {
     scopes: Scopes<'a>,
     renderer_names: OnceCell<MacroExpander<'static>>,
     expansions: Vec<MacroExpansion>,
+    definitions: Vec<DefinitionSite>,
+    token_base: usize,
     macro_budget: usize,
+    // Exclusive token frontier, including failed tests at the input limit.
+    observed: Cell<usize>,
 }
 
 impl<'a> Parser<'a> {
@@ -229,7 +318,7 @@ impl<'a> Parser<'a> {
     }
 
     fn macro_definition(&mut self, index: usize, limit: usize) -> (Node, usize) {
-        let Some((name, definition, end)) = self.scan_definition(index, limit) else {
+        let Some((name, arity, body, end)) = self.scan_definition(index, limit) else {
             // A renewal outside our supported syntax can change how the rest of
             // this scope expands. Keep that source visible until the scope ends.
             let end = if self.text(index) == "\\renewcommand" {
@@ -244,10 +333,7 @@ impl<'a> Parser<'a> {
                 DiagnosticKind::InvalidMacroDefinition,
             );
         };
-        self.scopes
-            .last_mut()
-            .expect("document scope")
-            .insert(name, definition);
+        self.bind(name, arity, body);
         self.node(index, end, NodeKind::MacroDefinition, Vec::new())
     }
 
@@ -255,7 +341,7 @@ impl<'a> Parser<'a> {
         &self,
         index: usize,
         limit: usize,
-    ) -> Option<(&'a str, Definition<'a>, usize)> {
+    ) -> Option<(usize, usize, Range<usize>, usize)> {
         use Argument::{Optional, Required};
 
         let (groups, end) = self
@@ -293,14 +379,27 @@ impl<'a> Parser<'a> {
         } else {
             0
         };
-        let body = &self.tokens[groups[groups.len() - 1] + 1..end - 1];
-        if body.iter().any(|token| {
+        let body = groups[groups.len() - 1] + 1..end - 1;
+        if self.tokens[body.clone()].iter().any(|token| {
             token.kind == TokenKind::Parameter
                 && macros::parameter(self.source, token.span).is_none_or(|index| index >= arity)
         }) {
             return None;
         }
-        Some((name, Definition { arity, body }, end))
+        Some((name_index, arity, body, end))
+    }
+
+    fn bind(&mut self, name: usize, arity: usize, body: Range<usize>) {
+        if self.scopes.len() == 1 {
+            self.definitions.push(DefinitionSite {
+                name: self.tokens[name].span,
+                arity,
+                body: body.start + self.token_base..body.end + self.token_base,
+            });
+        }
+        let name = self.text(name);
+        let definition = Definition { arity, body: &self.tokens[body] };
+        self.scopes.last_mut().expect("macro scope").insert(name, definition);
     }
 
     fn single_item(&self, open: usize, close: usize) -> Option<usize> {
@@ -506,8 +605,8 @@ impl<'a> Parser<'a> {
                         (_, "\\begin") => self.environment_end(index, limit)?,
                         (_, "\\end") => return None,
                         (_, "\\newcommand" | "\\renewcommand") => {
-                            if let Some((name, definition, end)) = self.scan_definition(index, limit) {
-                                self.scopes.last_mut().expect("math scope").insert(name, definition);
+                            if let Some((name, arity, body, end)) = self.scan_definition(index, limit) {
+                                self.bind(name, arity, body);
                                 end
                             } else {
                                 self.unknown_definition_end(index, limit)?
@@ -552,18 +651,26 @@ impl<'a> Parser<'a> {
     }
 
     fn paired_close(&self, index: usize, limit: usize) -> Option<usize> {
-        self.pairs[index].filter(|&close| close < limit)
+        let close = self.pairs[index].filter(|&close| close < limit);
+        self.observe(close.unwrap_or(limit));
+        close
     }
 
     fn skip_trivia(&self, mut index: usize, limit: usize) -> usize {
         while index < limit && self.tokens[index].kind.is_trivia() {
             index += 1;
         }
+        self.observe(index);
         index
     }
 
     fn at(&self, index: usize, limit: usize, kind: TokenKind) -> bool {
+        self.observe(index);
         index < limit && self.tokens[index].kind == kind
+    }
+
+    fn observe(&self, index: usize) {
+        self.observed.set(self.observed.get().max(index + 1));
     }
 
     fn text(&self, index: usize) -> &'a str {

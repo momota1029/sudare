@@ -1,18 +1,38 @@
 use crate::{SourceRange, Token, TokenKind};
 
-pub(crate) fn lex(source: &str) -> Vec<Token> {
+pub(crate) struct Lexed {
+    pub(crate) tokens: Vec<Token>,
+    // Failed raw-environment probes can inspect several later tokens.
+    raw_frontiers: Vec<(usize, usize)>,
+}
+
+impl Lexed {
+    pub(crate) fn frontier(&self, consumed: usize, byte: usize, prior: usize) -> usize {
+        let probes = self.raw_frontiers.partition_point(|(index, _)| *index <= consumed);
+        let raw = if probes == 0 { prior } else { self.raw_frontiers[probes - 1].1 };
+        raw.max(byte + 1)
+    }
+}
+
+pub(crate) fn lex(source: &str, mut start: usize, through: usize, mut frontier: usize) -> Lexed {
     let mut tokens = Vec::new();
-    let mut start = 0;
-    while start < source.len() {
+    let mut raw_frontiers = Vec::new();
+    while start < through {
         let (kind, len) = next_token(&source[start..]);
         let end = start + len;
+        if kind == TokenKind::ControlWord && &source[start..end] == "\\begin" {
+            let rest = &source[end..];
+            let name = environment_head(rest);
+            frontier = frontier.max(end + rest.len() - name.len() + "{verbatim*}".len());
+            raw_frontiers.push((tokens.len() + 1, frontier));
+        }
         tokens.push(Token {
             kind,
             span: SourceRange::new(start, end),
         });
         start = end;
     }
-    tokens
+    Lexed { tokens, raw_frontiers }
 }
 
 fn next_token(input: &str) -> (TokenKind, usize) {
@@ -110,8 +130,12 @@ fn verbatim(input: &str, prefix: usize) -> (TokenKind, usize) {
     (TokenKind::UnclosedVerbatim, prefix + line_len(input))
 }
 
+fn environment_head(input: &str) -> &str {
+    input.trim_start_matches([' ', '\t', '\r', '\n'])
+}
+
 fn raw_environment(input: &str, prefix: usize) -> Option<(TokenKind, usize)> {
-    let rest = input.trim_start_matches([' ', '\t', '\r', '\n']);
+    let rest = environment_head(input);
     let body = rest
         .strip_prefix("{verbatim}")
         .map(|body| (body, "\\end{verbatim}"))

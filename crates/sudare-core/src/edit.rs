@@ -55,7 +55,7 @@ impl Snapshot {
             let revision = self.revision.next();
             self.source
                 .replace_range(edit.range.start..edit.range.end, &edit.replacement);
-            *self = Self::parse(std::mem::take(&mut self.source));
+            self.reparse(edit);
             self.revision = revision;
         }
         Ok(())
