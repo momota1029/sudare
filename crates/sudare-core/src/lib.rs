@@ -1,9 +1,13 @@
 //! A lossless UTF-8 source model and a conservative parser for a subset of LaTeX.
 
+mod cursor;
+mod edit;
 mod lexer;
 mod parser;
 mod syntax;
 
+pub use cursor::{Affinity, MathSpans, Selection, Side, SourcePoint, TextProjection};
+pub use edit::{EditBuffer, EditError, SourceEdit};
 pub use syntax::{
     CommandId, Diagnostic, DiagnosticKind, HeadingLevel, MathKind, Node, NodeKind, OpaqueReason,
     SourceRange, Token, TokenKind,
