@@ -62,6 +62,35 @@ fn failed_and_unchanged_edits_preserve_source_syntax_and_history() {
     assert_eq!(model.redo(), None);
 }
 
+#[test]
+fn revisions_track_effective_edits_and_document_replacements() {
+    let source = r"\newcommand{\sq}[1]{#1^2}$\sq{x}$";
+    let mut model = EditBuffer::new(source.into());
+    let initial = model.snapshot().clone();
+    let rev0 = initial.revision();
+    let exponent = source.find('2').unwrap();
+    let change = edit(exponent, exponent + 1, "3");
+    model.apply(change.clone()).unwrap().unwrap();
+    let rev1 = model.snapshot().revision();
+    assert!(rev1 > rev0);
+    let token = model.snapshot().expansions()[0].tokens.last().unwrap();
+    assert_eq!(token.origin.slice(model.source()), Some("3"));
+    assert_eq!(model.apply(change), Ok(None));
+    assert_eq!(model.snapshot().revision(), rev1);
+
+    model.undo().unwrap();
+    let rev2 = model.snapshot().revision();
+    assert!(rev2 > rev1);
+    assert_eq!(model.snapshot().expansions(), initial.expansions());
+    model.redo().unwrap();
+    let rev3 = model.snapshot().revision();
+    assert!(rev3 > rev2);
+    model.replace_document(source.into());
+    assert!(model.snapshot().revision() > rev3);
+    assert_eq!(model.snapshot().expansions(), initial.expansions());
+    assert_eq!(model.undo(), None);
+}
+
 proptest! {
     #[test]
     fn repeated_valid_edits_replay_preserve_other_bytes_and_reparse(
@@ -91,7 +120,12 @@ proptest! {
             prop_assert_eq!(model.source(), host.as_str());
             prop_assert_eq!(&host[..start], prefix);
             prop_assert_eq!(&host[start + replacement.len()..], suffix);
-            prop_assert_eq!(model.snapshot(), &Snapshot::parse(host.clone()));
+            let fresh = Snapshot::parse(host.clone());
+            let current = model.snapshot();
+            prop_assert_eq!(current.tokens(), fresh.tokens());
+            prop_assert_eq!(current.nodes(), fresh.nodes());
+            prop_assert_eq!(current.diagnostics(), fresh.diagnostics());
+            prop_assert_eq!(current.expansions(), fresh.expansions());
         }
         let final_source = host.clone();
         for _ in 0..undo_count {

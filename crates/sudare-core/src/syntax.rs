@@ -64,6 +64,8 @@ pub enum NodeKind {
     Heading(HeadingLevel),
     Math(MathKind),
     Command(CommandId),
+    MacroDefinition,
+    MacroCall,
     Opaque(OpaqueReason),
 }
 
@@ -111,6 +113,7 @@ pub enum OpaqueReason {
     UnsafeTail,
     Verbatim,
     Malformed,
+    MacroExpansion,
     NestingLimit,
 }
 
@@ -129,5 +132,10 @@ pub enum DiagnosticKind {
     UnclosedMath,
     UnexpectedDelimiter,
     MissingArgument,
+    InvalidMacroDefinition,
+    InvalidMacroExpansion,
+    MacroCycle,
+    MacroDepthLimit,
+    MacroTokenLimit,
     NestingLimit,
 }

@@ -1,0 +1,270 @@
+use std::{collections::HashMap, rc::Rc};
+
+use crate::parser::{Argument, command_spec, group_pairs};
+use crate::{DiagnosticKind, SourceRange, Token, TokenKind};
+
+const MAX_DEPTH: usize = 32;
+const CALL_TOKEN_BUDGET: usize = 8_192;
+pub(crate) const DOCUMENT_TOKEN_BUDGET: usize = 131_072;
+
+/// A derived token. Its spelling is the source slice at its origin.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ExpandedToken {
+    pub kind: TokenKind,
+    pub origin: SourceRange,
+    /// The source argument body when this token came from an original argument.
+    pub argument: Option<SourceRange>,
+    /// A template token or parameter slot in a macro definition.
+    pub definition: Option<SourceRange>,
+}
+
+/// The derived tokens of one source invocation, in expansion order.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct MacroExpansion {
+    pub invocation: SourceRange,
+    pub tokens: Vec<ExpandedToken>,
+}
+
+impl MacroExpansion {
+    /// Maps a hit on a uniquely emitted argument token to that token's source.
+    /// Template tokens and duplicated argument tokens open the whole invocation.
+    pub fn hit_span(&self, index: usize) -> Option<SourceRange> {
+        let token = self.tokens.get(index)?;
+        let unique = token.argument.is_some()
+            && self
+                .tokens
+                .iter()
+                .filter(|other| other.origin == token.origin)
+                .take(2)
+                .count()
+                == 1;
+        Some(if unique { token.origin } else { self.invocation })
+    }
+}
+
+pub(crate) struct Definition<'a> {
+    pub(crate) arity: usize,
+    pub(crate) body: &'a [Token],
+}
+
+pub(crate) type Scopes<'a> = Vec<HashMap<&'a str, Definition<'a>>>;
+
+pub(crate) fn lookup<'a, 's>(scopes: &'s Scopes<'a>, name: &str) -> Option<&'s Definition<'a>> {
+    scopes.iter().rev().find_map(|scope| scope.get(name))
+}
+
+pub(crate) fn parameter(source: &str, span: SourceRange) -> Option<usize> {
+    match span.slice(source)?.as_bytes() {
+        [b'#', digit @ b'1'..=b'9'] => Some(usize::from(*digit - b'1')),
+        _ => None,
+    }
+}
+
+#[derive(Clone)]
+struct Piece<'a> {
+    token: ExpandedToken,
+    trail: Option<Rc<Trail<'a>>>,
+}
+
+// An argument carries the trail it already had. Only newly instantiated template
+// tokens inherit the invoking token's trail, so \id{\id{x}} is finite.
+struct Trail<'a> {
+    name: &'a str,
+    parent: Option<Rc<Trail<'a>>>,
+}
+
+impl Trail<'_> {
+    fn contains(&self, name: &str) -> bool {
+        let mut next = Some(self);
+        while let Some(frame) = next {
+            if frame.name == name {
+                return true;
+            }
+            next = frame.parent.as_deref();
+        }
+        false
+    }
+}
+
+pub(crate) struct CallArgument<'a> {
+    pub(crate) span: SourceRange,
+    pub(crate) tokens: &'a [Token],
+}
+
+pub(crate) fn expand<'a>(
+    source: &'a str,
+    scopes: &Scopes<'a>,
+    name: &'a str,
+    arguments: &[CallArgument<'a>],
+    math: bool,
+    document_budget: &mut usize,
+) -> Result<Vec<ExpandedToken>, DiagnosticKind> {
+    let mut expander = Expander {
+        source,
+        scopes,
+        call_budget: CALL_TOKEN_BUDGET,
+        document_budget,
+    };
+    let mut pieces = Vec::with_capacity(arguments.len());
+    for argument in arguments {
+        expander.spend(argument.tokens.len())?;
+        pieces.push(
+            argument
+                .tokens
+                .iter()
+                .map(|token| Piece {
+                    token: ExpandedToken {
+                        kind: token.kind,
+                        origin: token.span,
+                        argument: Some(argument.span),
+                        definition: None,
+                    },
+                    trail: None,
+                })
+                .collect::<Vec<_>>(),
+        );
+    }
+    let arguments = pieces.iter().map(Vec::as_slice).collect::<Vec<_>>();
+    let mut tokens = Vec::new();
+    expander.call(name, &arguments, None, 0, &mut tokens)?;
+    validate(source, &tokens, math)?;
+    Ok(tokens)
+}
+
+struct Expander<'a, 's> {
+    source: &'a str,
+    scopes: &'s Scopes<'a>,
+    call_budget: usize,
+    document_budget: &'s mut usize,
+}
+
+impl<'a> Expander<'a, '_> {
+    fn spend(&mut self, count: usize) -> Result<(), DiagnosticKind> {
+        let available = self.call_budget.min(*self.document_budget);
+        let spent = count.min(available);
+        self.call_budget -= spent;
+        *self.document_budget -= spent;
+        if spent < count {
+            return Err(DiagnosticKind::MacroTokenLimit);
+        }
+        Ok(())
+    }
+
+    fn call(
+        &mut self,
+        name: &'a str,
+        arguments: &[&[Piece<'a>]],
+        parent: Option<Rc<Trail<'a>>>,
+        depth: usize,
+        output: &mut Vec<ExpandedToken>,
+    ) -> Result<(), DiagnosticKind> {
+        if parent.as_deref().is_some_and(|trail| trail.contains(name)) {
+            return Err(DiagnosticKind::MacroCycle);
+        }
+        if depth == MAX_DEPTH {
+            return Err(DiagnosticKind::MacroDepthLimit);
+        }
+        let template = lookup(self.scopes, name).expect("registered macro").body;
+        self.spend(1 + template.len())?;
+        let trail = Some(Rc::new(Trail { name, parent }));
+        let mut body = Vec::new();
+        for token in template {
+            if token.kind == TokenKind::Parameter {
+                let index = parameter(self.source, token.span).expect("validated parameter");
+                let argument = arguments[index];
+                self.spend(argument.len())?;
+                body.extend(argument.iter().cloned().map(|mut piece| {
+                    piece.token.definition = piece.token.definition.or(Some(token.span));
+                    piece
+                }));
+            } else {
+                body.push(Piece {
+                    token: ExpandedToken {
+                        kind: token.kind,
+                        origin: token.span,
+                        argument: None,
+                        definition: Some(token.span),
+                    },
+                    trail: trail.clone(),
+                });
+            }
+        }
+        self.expand_body(&body, depth + 1, output)
+    }
+
+    fn expand_body(
+        &mut self,
+        body: &[Piece<'a>],
+        depth: usize,
+        output: &mut Vec<ExpandedToken>,
+    ) -> Result<(), DiagnosticKind> {
+        let pairs = group_pairs(body.iter().map(|piece| piece.token.kind));
+        let mut index = 0;
+        while let Some(piece) = body.get(index) {
+            index += 1;
+            if piece.token.kind == TokenKind::ControlWord {
+                let name = piece.token.origin.slice(self.source).expect("token origin");
+                if let Some(definition) = lookup(self.scopes, name) {
+                    let mut arguments = Vec::with_capacity(definition.arity);
+                    for _ in 0..definition.arity {
+                        while body.get(index).is_some_and(|p| p.token.kind.is_trivia()) {
+                            index += 1;
+                        }
+                        let close = pairs
+                            .get(index)
+                            .copied()
+                            .flatten()
+                            .filter(|_| body[index].token.kind == TokenKind::OpenBrace)
+                            .ok_or(DiagnosticKind::InvalidMacroExpansion)?;
+                        arguments.push(&body[index + 1..close]);
+                        index = close + 1;
+                    }
+                    self.call(name, &arguments, piece.trail.clone(), depth, output)?;
+                    continue;
+                }
+            }
+            output.push(piece.token);
+        }
+        Ok(())
+    }
+}
+
+fn validate(source: &str, tokens: &[ExpandedToken], math: bool) -> Result<(), DiagnosticKind> {
+    use TokenKind::*;
+
+    let error = DiagnosticKind::InvalidMacroExpansion;
+    let pairs = group_pairs(tokens.iter().map(|token| token.kind));
+    let mut brace_depth = 0;
+    for (index, token) in tokens.iter().enumerate() {
+        match token.kind {
+            OpenBrace if pairs[index].is_some() => brace_depth += 1,
+            CloseBrace if brace_depth > 0 => brace_depth -= 1,
+            ControlWord | ControlSymbol => {
+                let name = token.origin.slice(source).expect("token origin");
+                let spec = command_spec(name, math).ok_or(error)?;
+                let mut next = index + 1;
+                for argument in spec.arguments {
+                    while tokens.get(next).is_some_and(|token| token.kind.is_trivia()) {
+                        next += 1;
+                    }
+                    let expected = argument.token_kind();
+                    if tokens.get(next).is_none_or(|token| token.kind != expected) {
+                        if matches!(argument, Argument::Required) {
+                            return Err(error);
+                        }
+                        continue;
+                    }
+                    next = if matches!(argument, Argument::Star) {
+                        next + 1
+                    } else {
+                        pairs[next].ok_or(error)? + 1
+                    };
+                }
+            }
+            OpenBrace | CloseBrace | Dollar | Parameter | Verbatim | UnclosedVerbatim
+            | RawEnvironment | OpaqueTail => return Err(error),
+            _ => {}
+        }
+    }
+    Ok(())
+}

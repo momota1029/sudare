@@ -37,6 +37,22 @@ fn assert_lossless(source: &str) {
     for diagnostic in parsed.diagnostics() {
         assert!(diagnostic.span.slice(source).is_some());
     }
+    for expansion in parsed.expansions() {
+        assert!(!expansion.invocation.slice(source).unwrap().is_empty());
+        for token in &expansion.tokens {
+            assert!(!token.origin.slice(source).unwrap().is_empty());
+            if let Some(argument) = token.argument {
+                assert!(argument.slice(source).is_some());
+                assert!(expansion.invocation.start <= argument.start);
+                assert!(argument.end <= expansion.invocation.end);
+                assert!(argument.start <= token.origin.start);
+                assert!(token.origin.end <= argument.end);
+            }
+            if let Some(definition) = token.definition {
+                assert!(!definition.slice(source).unwrap().is_empty());
+            }
+        }
+    }
 }
 
 proptest! {
@@ -55,6 +71,7 @@ proptest! {
                 "|", "\\begin{custom}", "\\end{custom}", "\\unknown", "\\catcode",
                 "\\newcommand", "\\sqrt", "\\%", "% comment $ {", "\r\n", "\0", "字", "🦊",
                 "e\u{301}", "\\", "*", "#",
+                r"\newcommand{\swap}[2]{#2#1}", r"\swap{猫}{x}", r"\swap{",
             ]),
             0..200,
         )
@@ -153,6 +170,26 @@ fn math_closers_inside_comments_escapes_and_opaque_arguments_are_ignored() {
     assert!(parsed.tokens().iter().any(|token| {
         token.kind == TokenKind::Newline && token.span.slice(source) == Some("\r\n")
     }));
+}
+
+#[test]
+fn environment_closers_inside_opaque_arguments_are_ignored() {
+    let environment =
+        r"\begin{outer}\unknown[\end{outer}]{x}\subsection{hidden}\end{outer}";
+    let source = format!(r"{environment}\section{{visible}}");
+    let snapshot = Snapshot::parse(source.clone());
+    assert_lossless(&source);
+    assert!(snapshot.diagnostics().is_empty());
+    assert_eq!(snapshot.nodes().len(), 2);
+    assert_eq!(
+        snapshot.nodes()[0].kind,
+        NodeKind::Opaque(OpaqueReason::UnknownEnvironment)
+    );
+    assert_eq!(snapshot.nodes()[0].span.slice(&source), Some(environment));
+    assert_eq!(
+        snapshot.nodes()[1].kind,
+        NodeKind::Heading(HeadingLevel::Section)
+    );
 }
 
 #[test]

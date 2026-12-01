@@ -3,13 +3,21 @@ use crate::{
     SourceRange, Token, TokenKind,
 };
 
+use crate::macros::{self, Definition, MacroExpansion, Scopes};
+
 const MAX_NESTING: usize = 64;
 
-pub(crate) fn parse(source: &str, tokens: &[Token]) -> (Vec<Node>, Vec<Diagnostic>) {
+pub(crate) fn parse(
+    source: &str,
+    tokens: &[Token],
+) -> (Vec<Node>, Vec<Diagnostic>, Vec<MacroExpansion>) {
     let mut parser = Parser {
         source,
         tokens,
-        pairs: group_pairs(tokens),
+        pairs: group_pairs(tokens.iter().map(|token| token.kind)),
+        scopes: vec![Default::default()],
+        expansions: Vec::new(),
+        macro_budget: macros::DOCUMENT_TOKEN_BUDGET,
         diagnostics: tokens
             .last()
             .filter(|token| token.kind == TokenKind::OpaqueTail)
@@ -21,18 +29,18 @@ pub(crate) fn parse(source: &str, tokens: &[Token]) -> (Vec<Node>, Vec<Diagnosti
             .collect(),
     };
     let nodes = parser.nodes(0, tokens.len(), Context::default());
-    (nodes, parser.diagnostics)
+    (nodes, parser.diagnostics, parser.expansions)
 }
 
 /// Square brackets can nest, but brackets inside braces cannot close an outer option.
-fn group_pairs(tokens: &[Token]) -> Vec<Option<usize>> {
+pub(crate) fn group_pairs(tokens: impl ExactSizeIterator<Item = TokenKind>) -> Vec<Option<usize>> {
     use TokenKind::*;
 
     let mut pairs = vec![None; tokens.len()];
     let mut braces = Vec::new();
     let mut brackets = Vec::new();
-    for (index, token) in tokens.iter().enumerate() {
-        match token.kind {
+    for (index, kind) in tokens.enumerate() {
+        match kind {
             OpenBrace => braces.push((index, brackets.len())),
             CloseBrace => {
                 if let Some((open, floor)) = braces.pop() {
@@ -75,9 +83,12 @@ struct Parser<'a> {
     tokens: &'a [Token],
     pairs: Vec<Option<usize>>,
     diagnostics: Vec<Diagnostic>,
+    scopes: Scopes<'a>,
+    expansions: Vec<MacroExpansion>,
+    macro_budget: usize,
 }
 
-impl Parser<'_> {
+impl<'a> Parser<'a> {
     fn nodes(&mut self, mut index: usize, limit: usize, context: Context) -> Vec<Node> {
         let mut nodes = Vec::new();
         while index < limit {
@@ -85,6 +96,13 @@ impl Parser<'_> {
             nodes.push(node);
             index = end;
         }
+        nodes
+    }
+
+    fn scoped_nodes(&mut self, index: usize, limit: usize, context: Context) -> Vec<Node> {
+        self.scopes.push(Default::default());
+        let nodes = self.nodes(index, limit, context);
+        self.scopes.pop();
         nodes
     }
 
@@ -136,13 +154,14 @@ impl Parser<'_> {
         if context.depth == MAX_NESTING {
             return self.nesting_limit(index, close + 1);
         }
-        let children = self.nodes(index + 1, close, context.nested());
+        let children = self.scoped_nodes(index + 1, close, context.nested());
         self.node(index, close + 1, NodeKind::Group, children)
     }
 
     fn command(&mut self, index: usize, limit: usize, context: Context) -> (Node, usize) {
         let name = self.text(index);
         match name {
+            "\\newcommand" => return self.macro_definition(index, limit),
             "\\begin" => {
                 return match self.environment_end(index, limit) {
                     Some(end) => self.opaque(index, end, OpaqueReason::UnknownEnvironment),
@@ -173,6 +192,11 @@ impl Parser<'_> {
             _ => {}
         }
 
+        if let Some(definition) = macros::lookup(&self.scopes, name) {
+            let arity = definition.arity;
+            return self.macro_call(index, limit, context, name, arity);
+        }
+
         let Some(spec) = command_spec(name, context.math) else {
             return match self.unknown_arguments(index + 1, limit) {
                 Some(end) => self.opaque(index, end, OpaqueReason::UnknownCommand),
@@ -197,6 +221,125 @@ impl Parser<'_> {
         self.node(index, end, spec.kind, children)
     }
 
+    fn macro_definition(&mut self, index: usize, limit: usize) -> (Node, usize) {
+        let Some((name, definition, end)) = self.scan_definition(index + 1, limit) else {
+            let next = self.skip_trivia(index + 1, limit);
+            let after_star = if self.at(next, limit, TokenKind::Star) {
+                next + 1
+            } else {
+                index + 1
+            };
+            let end = self.unknown_arguments(after_star, limit).unwrap_or(limit);
+            return self.problem(
+                index,
+                end,
+                OpaqueReason::MacroExpansion,
+                DiagnosticKind::InvalidMacroDefinition,
+            );
+        };
+        self.scopes
+            .last_mut()
+            .expect("document scope")
+            .insert(name, definition);
+        self.node(index, end, NodeKind::MacroDefinition, Vec::new())
+    }
+
+    fn scan_definition(
+        &self,
+        start: usize,
+        limit: usize,
+    ) -> Option<(&'a str, Definition<'a>, usize)> {
+        use Argument::{Optional, Required};
+
+        let (groups, end) = self
+            .scan_arguments(start, limit, &[Required, Optional, Required])
+            .ok()?;
+        let name_open = groups[0];
+        let name_close = self.paired_close(name_open, limit)?;
+        let name_index = self.single_item(name_open, name_close)?;
+        if self.tokens[name_index].kind != TokenKind::ControlWord {
+            return None;
+        }
+        let name = self.text(name_index);
+        if matches!(name, "\\newcommand" | "\\begin" | "\\end")
+            || command_spec(name, true).is_some()
+            || command_spec(name, false).is_some()
+            || macros::lookup(&self.scopes, name).is_some()
+        {
+            return None;
+        }
+        let arity = if groups.len() == 3 {
+            let open = groups[1];
+            let close = self.paired_close(open, limit)?;
+            match self.text(self.single_item(open, close)?).as_bytes() {
+                [digit @ b'0'..=b'9'] => usize::from(*digit - b'0'),
+                _ => return None,
+            }
+        } else {
+            0
+        };
+        let body = &self.tokens[groups[groups.len() - 1] + 1..end - 1];
+        if body.iter().any(|token| {
+            token.kind == TokenKind::Parameter
+                && macros::parameter(self.source, token.span).is_none_or(|index| index >= arity)
+        }) {
+            return None;
+        }
+        Some((name, Definition { arity, body }, end))
+    }
+
+    fn single_item(&self, open: usize, close: usize) -> Option<usize> {
+        let item = self.skip_trivia(open + 1, close);
+        (item < close && self.skip_trivia(item + 1, close) == close).then_some(item)
+    }
+
+    fn macro_call(
+        &mut self,
+        index: usize,
+        limit: usize,
+        context: Context,
+        name: &'a str,
+        arity: usize,
+    ) -> (Node, usize) {
+        let required = [Argument::Required; 9];
+        let (groups, end) = match self.scan_arguments(index + 1, limit, &required[..arity]) {
+            Ok(result) => result,
+            Err((end, diagnostic)) => {
+                return self.problem(index, end, OpaqueReason::MacroExpansion, diagnostic);
+            }
+        };
+        let arguments = groups
+            .into_iter()
+            .map(|open| {
+                let close = self.pairs[open].expect("scanned argument");
+                macros::CallArgument {
+                    span: SourceRange::new(
+                        self.tokens[open].span.end,
+                        self.tokens[close].span.start,
+                    ),
+                    tokens: &self.tokens[open + 1..close],
+                }
+            })
+            .collect::<Vec<_>>();
+        match macros::expand(
+            self.source,
+            &self.scopes,
+            name,
+            &arguments,
+            context.math,
+            &mut self.macro_budget,
+        ) {
+            Ok(tokens) => {
+                self.expansions.push(MacroExpansion {
+                    invocation: self.span(index, end),
+                    tokens,
+                });
+                self.node(index, end, NodeKind::MacroCall, Vec::new())
+            }
+            Err(kind) => self.problem(index, end, OpaqueReason::MacroExpansion, kind),
+        }
+    }
+
     fn scan_arguments(
         &self,
         mut end: usize,
@@ -206,12 +349,7 @@ impl Parser<'_> {
         let mut arguments = Vec::new();
         for argument in spec {
             let next = self.skip_trivia(end, limit);
-            let expected = match argument {
-                Argument::Star => TokenKind::Star,
-                Argument::Optional => TokenKind::OpenBracket,
-                Argument::Required => TokenKind::OpenBrace,
-            };
-            if !self.at(next, limit, expected) {
+            if !self.at(next, limit, argument.token_kind()) {
                 if matches!(argument, Argument::Required) {
                     return Err((end, DiagnosticKind::MissingArgument));
                 }
@@ -249,7 +387,7 @@ impl Parser<'_> {
             match self.tokens[next].kind {
                 TokenKind::OpenBrace => next = self.paired_close(next, limit)? + 1,
                 TokenKind::OpaqueTail | TokenKind::CloseBrace => return None,
-                TokenKind::ControlWord => match self.text(next) {
+                TokenKind::ControlWord | TokenKind::ControlSymbol => match self.text(next) {
                     "\\begin" => {
                         let (name, end) = self.environment_name(next + 1, limit)?;
                         names.push(name);
@@ -265,7 +403,7 @@ impl Parser<'_> {
                         }
                         next = end;
                     }
-                    _ => next += 1,
+                    _ => next = self.protected_command_end(next, limit, false)?,
                 },
                 _ => next += 1,
             }
@@ -303,7 +441,7 @@ impl Parser<'_> {
         if context.depth == MAX_NESTING {
             return self.nesting_limit(index, end);
         }
-        let children = self.nodes(
+        let children = self.scoped_nodes(
             open_end,
             close,
             Context {
@@ -343,7 +481,7 @@ impl Parser<'_> {
                         }
                         (_, "\\begin") => self.environment_end(index, limit)?,
                         (_, "\\end") => return None,
-                        _ => self.math_command_end(index, limit, name)?,
+                        _ => self.protected_command_end(index, limit, true)?,
                     };
                 }
                 OpenBrace => index = self.paired_close(index, limit)? + 1,
@@ -354,9 +492,16 @@ impl Parser<'_> {
         None
     }
 
-    fn math_command_end(&self, index: usize, limit: usize, name: &str) -> Option<usize> {
-        let Some(spec) = command_spec(name, true) else {
-            return self.unknown_arguments(index + 1, limit);
+    fn protected_command_end(&self, index: usize, limit: usize, math: bool) -> Option<usize> {
+        let name = self.text(index);
+        let Some(spec) = command_spec(name, math) else {
+            let next = self.skip_trivia(index + 1, limit);
+            let after_command = if name == "\\newcommand" && self.at(next, limit, TokenKind::Star) {
+                next + 1
+            } else {
+                index + 1
+            };
+            return self.unknown_arguments(after_command, limit);
         };
         match self.scan_arguments(index + 1, limit, spec.arguments) {
             Ok((_, end)) | Err((end, DiagnosticKind::MissingArgument)) => Some(end),
@@ -379,7 +524,7 @@ impl Parser<'_> {
         index < limit && self.tokens[index].kind == kind
     }
 
-    fn text(&self, index: usize) -> &'_ str {
+    fn text(&self, index: usize) -> &'a str {
         let span = self.tokens[index].span;
         &self.source[span.start..span.end]
     }
@@ -429,18 +574,28 @@ impl Parser<'_> {
 }
 
 #[derive(Clone, Copy, Debug)]
-enum Argument {
+pub(crate) enum Argument {
     Star,
     Optional,
     Required,
 }
 
-struct CommandSpec {
-    kind: NodeKind,
-    arguments: &'static [Argument],
+impl Argument {
+    pub(crate) fn token_kind(self) -> TokenKind {
+        match self {
+            Self::Star => TokenKind::Star,
+            Self::Optional => TokenKind::OpenBracket,
+            Self::Required => TokenKind::OpenBrace,
+        }
+    }
 }
 
-fn command_spec(name: &str, math: bool) -> Option<CommandSpec> {
+pub(crate) struct CommandSpec {
+    pub(crate) kind: NodeKind,
+    pub(crate) arguments: &'static [Argument],
+}
+
+pub(crate) fn command_spec(name: &str, math: bool) -> Option<CommandSpec> {
     use Argument::*;
     use CommandId::*;
     use HeadingLevel::*;

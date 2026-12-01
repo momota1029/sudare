@@ -183,6 +183,15 @@ impl Node {
         })
     }
 
+    /// Whether a closed math node has no opaque syntax in its parsed body.
+    pub fn math_has_supported_syntax(&self) -> bool {
+        fn contains_opaque(node: &Node) -> bool {
+            matches!(node.kind, NodeKind::Opaque(_)) || node.children.iter().any(contains_opaque)
+        }
+
+        matches!(self.kind, NodeKind::Math(_)) && !contains_opaque(self)
+    }
+
     /// The mandatory title's source range, excluding its braces.
     pub fn heading_title(&self) -> Option<SourceRange> {
         if !matches!(self.kind, NodeKind::Heading(_)) {

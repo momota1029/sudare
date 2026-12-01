@@ -52,9 +52,11 @@ impl Snapshot {
     pub fn apply_edit(&mut self, edit: &SourceEdit) -> Result<(), EditError> {
         edit.range.validate(self.source())?;
         if edit.range.slice(self.source()) != Some(edit.replacement.as_str()) {
+            let revision = self.revision.next();
             self.source
                 .replace_range(edit.range.start..edit.range.end, &edit.replacement);
             *self = Self::parse(std::mem::take(&mut self.source));
+            self.revision = revision;
         }
         Ok(())
     }
@@ -131,6 +133,8 @@ impl EditBuffer {
 
     /// Replaces the document and clears history without producing an edit event.
     pub fn replace_document(&mut self, source: String) {
+        let revision = self.snapshot.revision.next();
         *self = Self::new(source);
+        self.snapshot.revision = revision;
     }
 }

@@ -32,7 +32,7 @@ fn next_token(input: &str) -> (TokenKind, usize) {
         b'$' => (Dollar, 1),
         b'*' => (Star, 1),
         b'^' if bytes.get(1) == Some(&b'^') => (OpaqueTail, input.len()),
-        b'#' => (Parameter, 1),
+        b'#' => (Parameter, 1 + usize::from(bytes.get(1).is_some_and(u8::is_ascii_digit))),
         _ => (
             Text,
             run(bytes, |b| {
