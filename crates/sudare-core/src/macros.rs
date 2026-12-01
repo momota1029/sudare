@@ -40,6 +40,20 @@ impl MacroExpansion {
                 == 1;
         Some(if unique { token.origin } else { self.invocation })
     }
+
+    pub(crate) fn hit_spans(&self) -> impl Iterator<Item = SourceRange> + '_ {
+        let mut counts = HashMap::with_capacity(self.tokens.len());
+        for token in &self.tokens {
+            *counts.entry(token.origin).or_insert(0usize) += 1;
+        }
+        self.tokens.iter().map(move |token| {
+            if token.argument.is_some() && counts[&token.origin] == 1 {
+                token.origin
+            } else {
+                self.invocation
+            }
+        })
+    }
 }
 
 pub(crate) struct Definition<'a> {

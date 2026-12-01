@@ -1,5 +1,3 @@
-use std::borrow::Cow;
-
 use crate::input::Composition;
 use sudare_core::{
     Affinity, HeadingLevel, MathKind, MathSpans, Node, NodeKind, Selection, Side, Snapshot,
@@ -72,19 +70,20 @@ pub(crate) fn parts(
             }
             NodeKind::Math(kind) => {
                 let display = matches!(kind, MathKind::DisplayDollar | MathKind::Brackets);
-                if math_preview && !opened && node.math_has_supported_syntax() {
-                    if let Some(spans) = node.math_spans() {
-                        parts.push(Part {
-                            span: node.span,
-                            text: node.span.slice(source).unwrap().to_owned(),
-                            kind: PartKind::Math {
-                                spans,
-                                body: math_body(snapshot, node, spans.body).into_owned(),
-                            },
-                            block: display,
-                        });
-                        continue;
-                    }
+                if math_preview && !opened
+                    && let Some(spans) = node.math_spans()
+                    && let Some(input) = snapshot.formula_input(node.span.start)
+                {
+                    parts.push(Part {
+                        span: node.span,
+                        text: node.span.slice(source).unwrap().to_owned(),
+                        kind: PartKind::Math {
+                            spans,
+                            body: input.into_latex().into_owned(),
+                        },
+                        block: display,
+                    });
+                    continue;
                 }
                 push_text(&mut parts, source, node.span, TextStyle::Source, display);
             }
@@ -191,67 +190,8 @@ pub(crate) fn open_formula_body(
     } else {
         (snapshot, original)
     };
-    if !node.math_has_supported_syntax() {
-        return None;
-    }
-    let body = math_body(snapshot, node, node.math_spans()?.body);
+    let body = snapshot.formula_input(node.span.start)?.into_latex();
     (!body.trim().is_empty() && ratex_parser::parse(&body).is_ok()).then(|| body.into_owned())
-}
-
-fn math_body<'a>(snapshot: &'a Snapshot, node: &Node, body: SourceRange) -> Cow<'a, str> {
-    fn collect_definitions<'a>(
-        node: &Node,
-        replacements: &mut Vec<(SourceRange, Option<&'a [sudare_core::ExpandedToken]>)>,
-    ) {
-        for child in &node.children {
-            if child.kind == NodeKind::MacroDefinition {
-                replacements.push((child.span, None));
-            }
-            collect_definitions(child, replacements);
-        }
-    }
-
-    let source = snapshot.source();
-    let expansions = snapshot.expansions();
-    let first = expansions.partition_point(|expansion| expansion.invocation.start < body.start);
-    let mut replacements = Vec::new();
-    collect_definitions(node, &mut replacements);
-    replacements.extend(
-        expansions[first..]
-            .iter()
-            .take_while(|expansion| expansion.invocation.end <= body.end)
-            .map(|expansion| (expansion.invocation, Some(expansion.tokens.as_slice()))),
-    );
-    if replacements.is_empty() {
-        return Cow::Borrowed(body.slice(source).unwrap());
-    }
-    replacements.sort_unstable_by_key(|(span, _)| span.start);
-
-    let mut result = String::new();
-    let mut cursor = body.start;
-    for (span, expansion) in replacements {
-        result.push_str(&source[cursor..span.start]);
-        if let Some(tokens) = expansion {
-            for token in tokens {
-                result.push_str(token.origin.slice(source).unwrap());
-                // Keep a control word from merging with letters in the next token.
-                if token.kind == sudare_core::TokenKind::ControlWord {
-                    result.push(' ');
-                }
-            }
-        } else if snapshot.tokens()
-            .get(snapshot.tokens().partition_point(|token| token.span.end < span.start))
-            .is_some_and(|token| {
-                token.span.end == span.start && token.kind == sudare_core::TokenKind::ControlWord
-            })
-        {
-            // A definition produces no glyphs but still separates source tokens.
-            result.push(' ');
-        }
-        cursor = span.end;
-    }
-    result.push_str(&source[cursor..body.end]);
-    Cow::Owned(result)
 }
 
 pub(crate) fn math_step(

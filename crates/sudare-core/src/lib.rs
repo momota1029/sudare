@@ -2,6 +2,7 @@
 
 mod cursor;
 mod edit;
+mod formula;
 mod incremental;
 mod lexer;
 mod macros;
@@ -10,6 +11,7 @@ mod syntax;
 
 pub use cursor::{Affinity, MathSpans, Selection, Side, SourcePoint, TextProjection};
 pub use edit::{EditBuffer, EditError, SourceEdit};
+pub use formula::{FormulaInput, FormulaOrigin, FormulaSegment};
 pub use macros::{ExpandedToken, MacroExpansion};
 pub use syntax::{
     CommandId, Diagnostic, DiagnosticKind, HeadingLevel, MathKind, Node, NodeKind, OpaqueReason,
