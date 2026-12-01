@@ -68,6 +68,20 @@ impl SelectableMath {
         *self.geometry.borrow_mut() = None;
         cx.notify();
     }
+    fn select_point(&mut self, position: Point<Pixels>) {
+        self.selection =
+            self.root
+                .as_ref()
+                .zip(*self.geometry.borrow())
+                .and_then(|(root, origin)| {
+                    let p = position - origin;
+                    Selection::hit(
+                        root,
+                        f32::from(p.x) as f64 / self.font_size as f64,
+                        f32::from(p.y) as f64 / self.font_size as f64,
+                    )
+                });
+    }
     pub fn selected_range(&self) -> Option<SourceRange> {
         self.selection.as_ref()?.range(self.root.as_ref()?)
     }
@@ -104,6 +118,10 @@ impl SelectableMath {
         Some(edit)
     }
 }
+fn canvas_height(formula_height: Option<Pixels>) -> Pixels {
+    formula_height.map_or(px(84.), |height| (height + px(24.)).max(px(84.)))
+}
+
 impl EventEmitter<SourceEdit> for SelectableMath {}
 impl Focusable for SelectableMath {
     fn focus_handle(&self, _: &App) -> FocusHandle {
@@ -132,6 +150,7 @@ impl Render for SelectableMath {
                 &mut fonts,
             )
         };
+        let content_height = canvas_height(formula.as_ref().map(|f| f.size.height));
         let fallback = self.backend == MathBackend::InHouse && self.root.is_none();
         let label = if let Some(range) = self.selected_range() {
             format!(
@@ -188,12 +207,13 @@ impl Render for SelectableMath {
                 },
             )
             .w_full()
-            .h(px(84.))
+            .h(content_height)
+            .flex_shrink_0()
             .into_any_element()
         } else {
             *self.geometry.borrow_mut() = None;
             div()
-                .h(px(84.))
+                .h(content_height)
                 .p_3()
                 .text_sm()
                 .child(body.to_owned())
@@ -201,21 +221,15 @@ impl Render for SelectableMath {
         };
         div()
             .w_full()
-            .h(px(108.))
+            .h(content_height + px(24.))
+            .flex_shrink_0()
             .track_focus(&self.focus)
             .cursor_pointer()
             .on_mouse_down(
                 MouseButton::Left,
                 cx.listener(|this, event: &gpui_kit::MouseDownEvent, window, cx| {
                     window.focus(&this.focus, cx);
-                    if let (Some(root), Some(origin)) = (&this.root, *this.geometry.borrow()) {
-                        let p = event.position - origin;
-                        this.selection = Selection::hit(
-                            root,
-                            f32::from(p.x) as f64 / this.font_size as f64,
-                            f32::from(p.y) as f64 / this.font_size as f64,
-                        );
-                    }
+                    this.select_point(event.position);
                     cx.notify();
                 }),
             )
@@ -296,6 +310,61 @@ mod tests {
         });
         assert_eq!(events.borrow().len(), 1);
     }
+    #[gpui::test]
+    fn tall_formula_canvas_and_absolute_clicks(cx: &mut TestAppContext) {
+        let window = cx.open_window(size(px(480.), px(800.)), |_, cx| {
+            SelectableMath::new(
+                r"\begin{bmatrix}a&b\\c&d\\e&f\\g&h\end{bmatrix}".into(),
+                true,
+                MathBackend::InHouse,
+                28.,
+                cx,
+            )
+        });
+        window
+            .update(cx, |view, window, _| {
+                let root = view.root.as_ref().unwrap().clone();
+                let formula = Formula::from_boxes(
+                    &root,
+                    28.,
+                    rgb(0).into(),
+                    window,
+                    &mut GlyphFonts::default(),
+                );
+                let height = canvas_height(Some(formula.size.height));
+                assert!(height > px(84.));
+                let canvas_top = px(200.);
+                let origin = point(px(112.), canvas_top + (height - formula.size.height) / 2.);
+                assert!(origin.y >= canvas_top);
+                assert!(origin.y + formula.size.height <= canvas_top + height);
+                let baseline = origin + point(px(2.), formula.baseline);
+                *view.geometry.borrow_mut() = Some(baseline);
+                fn leaves<'a>(b: &'a BoxNode, out: &mut Vec<&'a BoxNode>) {
+                    if matches!(b.kind, sudare_math::Kind::Symbol(..)) {
+                        out.push(b);
+                    }
+                    for c in &b.children {
+                        leaves(c, out);
+                    }
+                }
+                let mut targets = vec![];
+                leaves(&root, &mut targets);
+                assert_eq!(targets.len(), 8);
+                for b in targets {
+                    let p = baseline
+                        + point(
+                            px((b.rect.x + b.rect.width / 2.) as f32 * 28.),
+                            px((b.rect.y + b.rect.height / 2.) as f32 * 28.),
+                        );
+                    view.select_point(p);
+                    assert_eq!(view.selected_range(), Some(b.span));
+                }
+                view.select_point(point(px(20.), px(20.)));
+                assert!(view.selected_range().is_none());
+            })
+            .unwrap();
+    }
+
     #[gpui::test]
     fn unsupported_formula_retains_ratex_then_source(cx: &mut TestAppContext) {
         let window = cx.open_window(size(px(480.), px(280.)), |_, cx| {

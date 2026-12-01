@@ -102,7 +102,8 @@ impl Render for Compare {
             page = page.child(
                 div()
                     .flex()
-                    .h(px(108.))
+                    .min_h(px(108.))
+                    .flex_shrink_0()
                     .border_t_1()
                     .border_color(rgb(0xdce2e7))
                     .child(div().w(px(420.)).p_3().text_size(px(14.)).child(format!(
@@ -125,7 +126,7 @@ impl Render for Compare {
 }
 fn main() {
     application().run(|cx| {
-        let bounds = Bounds::centered(None, size(px(1380.), px(1100.)), cx);
+        let bounds = Bounds::centered(None, size(px(1380.), px(1600.)), cx);
         cx.open_window(
             WindowOptions {
                 window_bounds: Some(WindowBounds::Windowed(bounds)),

@@ -88,3 +88,10 @@ matrix の本文は text style、aligned は display style。行 strut は
 列は非連続のソース範囲になるため、既存の単一 SourceRange の選択では
 列全体の同時選択は提供しない。セルと行の構造選択、および各列の位置での
 hit test を検証する。
+
+## 第2段階: widget の高さ
+
+canvas は組版済み Formula の実高に上下24pxを加えた高さ（最小84px）を使い、
+選択状態ラベル24pxを別に確保する。デモ行も固定高を廃止した。
+描画時の baseline 原点をクリック変換と共有し、4行の行列の8セルに対して
+画面座標から元 byte range への hit をテストする。RaTeX fallback も同じ高さ計算を使う。
