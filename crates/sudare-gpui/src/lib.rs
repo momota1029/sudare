@@ -1,5 +1,7 @@
 //! An embeddable, source-backed LaTeX editor for GPUI.
 
+use std::rc::Rc;
+
 mod input;
 mod layout;
 mod math;
@@ -12,7 +14,7 @@ use gpui_kit::{
 };
 
 pub use sudare_core::{Affinity, EditError, Selection, SourceEdit, SourcePoint, SourceRange};
-use sudare_core::EditBuffer;
+use sudare_core::{EditBuffer, NodeKind};
 
 use layout::{DocumentElement, DocumentLayout, Geometry};
 use input::Composition;
@@ -131,16 +133,47 @@ impl SudaRe {
         let Ok(point) = point.snap_grapheme(self.source()) else {
             return;
         };
-        self.selection = if extend {
+        let selection = if extend {
             Selection { head: point, ..self.selection }
         } else {
             collapsed(point)
         };
+        self.set_selection(selection, cx);
+    }
+
+    fn set_selection(&mut self, selection: Selection, cx: &mut Context<Self>) {
+        let previous = self.selection;
+        if self.mode == ViewMode::Mixed && self.painted_layout().is_some() && previous != selection {
+            let nodes = self.buffer.snapshot().nodes();
+            let changes_projection = [previous.head, previous.anchor, selection.head, selection.anchor]
+                .into_iter()
+                .any(|point| {
+                    let index = nodes.partition_point(|node| {
+                        node.span.end < point.byte
+                            || node.span.end == point.byte && point.affinity == Affinity::After
+                    });
+                    let Some(node) = nodes.get(index) else { return false };
+                    let active = |selection: Selection| projection::active(node.span, selection);
+                    active(previous) != active(selection)
+                        && (matches!(node.kind, NodeKind::Heading(_))
+                            || self.options.math_preview && node.math_has_supported_syntax())
+                });
+            if changes_projection {
+                self.invalidate_layout();
+            }
+        }
+        self.selection = selection;
         self.desired_x = None;
         cx.notify();
     }
 
-    fn move_horizontally(&mut self, forward: bool, extend: bool, cx: &mut Context<Self>) {
+    fn move_horizontally(
+        &mut self,
+        forward: bool,
+        extend: bool,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) {
         let range = self.selection.range();
         if !extend && range.start != range.end {
             let point = if forward {
@@ -152,7 +185,7 @@ impl SudaRe {
             return;
         }
 
-        let formula_entry = self.painted_layout().and_then(|layout| {
+        let formula_entry = self.layout_for_navigation(window).and_then(|layout| {
             self.buffer.snapshot().nodes().iter().find_map(|node| {
                 let next = projection::math_step(node, self.selection, forward, extend)?;
                 layout.has_formula(node.span).then_some(next)
@@ -170,8 +203,14 @@ impl SudaRe {
         }
     }
 
-    fn move_vertically(&mut self, down: bool, extend: bool, cx: &mut Context<Self>) {
-        let next = self.painted_layout().and_then(|layout| {
+    fn move_vertically(
+        &mut self,
+        down: bool,
+        extend: bool,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) {
+        let next = self.layout_for_navigation(window).and_then(|layout| {
             layout.move_vertically(self.selection.head, down, self.desired_x, extend)
         });
         if let Some((point, x)) = next {
@@ -227,12 +266,10 @@ impl SudaRe {
         if (modifiers.control || modifiers.platform) && !modifiers.alt {
             match key {
                 "a" => {
-                    self.selection = Selection {
+                    self.set_selection(Selection {
                         anchor: SourcePoint::new(0, Affinity::Before),
                         head: SourcePoint::new(self.source().len(), Affinity::After),
-                    };
-                    self.desired_x = None;
-                    cx.notify();
+                    }, cx);
                 }
                 "c" => self.copy(cx),
                 "x" => {
@@ -257,12 +294,12 @@ impl SudaRe {
             }
         } else if !modifiers.alt && !modifiers.control && !modifiers.platform {
             match key {
-                "left" => self.move_horizontally(false, extend, cx),
-                "right" => self.move_horizontally(true, extend, cx),
-                "up" => self.move_vertically(false, extend, cx),
-                "down" => self.move_vertically(true, extend, cx),
+                "left" => self.move_horizontally(false, extend, window, cx),
+                "right" => self.move_horizontally(true, extend, window, cx),
+                "up" => self.move_vertically(false, extend, window, cx),
+                "down" => self.move_vertically(true, extend, window, cx),
                 "home" | "end" => {
-                    if let Some(layout) = self.painted_layout() {
+                    if let Some(layout) = self.layout_for_navigation(window) {
                         let caret = layout.bounds(self.selection.head, self.selection.head.byte);
                         let x = if key == "home" { px(-1.) } else { px(f32::MAX) };
                         let point = layout.point_at(gpui_kit::point(x, caret.top()), true);
@@ -328,6 +365,13 @@ impl EventEmitter<SourceEdit> for SudaRe {}
 impl SudaRe {
     fn painted_layout(&self) -> Option<&DocumentLayout> {
         self.geometry.as_ref()?.layout.as_deref()
+    }
+
+    fn layout_for_navigation(&self, window: &Window) -> Option<Rc<DocumentLayout>> {
+        let geometry = self.geometry.as_ref()?;
+        Some(geometry.layout.clone().unwrap_or_else(|| {
+            Rc::new(self.measure(geometry.bounds.size.width, window))
+        }))
     }
 
     fn invalidate_layout(&mut self) {

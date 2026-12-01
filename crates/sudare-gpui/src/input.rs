@@ -61,14 +61,7 @@ impl SudaRe {
         let previous = self.composition.as_ref();
         let target = range.map_or_else(
             || previous.map_or(self.selection.range(), |mark| mark.marked),
-            |range| {
-                let span = from_utf16(source, range);
-                if previous.is_some_and(|mark| mark.marked == span) {
-                    span
-                } else {
-                    grapheme_selection(source, span).range()
-                }
-            },
+            |range| from_utf16(source, range),
         );
         let (source_range, visible) = previous.map_or((target, target), |mark| {
             let old = mark.visible_range;
@@ -138,13 +131,12 @@ impl EntityInputHandler for SudaRe {
         let selection = grapheme_selection(text, from_utf16(text, range));
         if let Some(mark) = &mut self.composition {
             mark.selection = selection;
+            self.desired_x = None;
             window.invalidate_character_coordinates();
+            cx.notify();
         } else {
-            self.selection = selection;
-            self.invalidate_layout();
+            self.set_selection(selection, cx);
         }
-        self.desired_x = None;
-        cx.notify();
         window.notify_text_selection_changed(&self.focus);
     }
 
@@ -222,9 +214,7 @@ impl EntityInputHandler for SudaRe {
             self.set_head(SourcePoint::new(inserted.end, Affinity::After), false, cx);
         } else {
             let source = self.source();
-            let range = range.map_or(self.selection.range(), |range| {
-                grapheme_selection(source, from_utf16(source, range)).range()
-            });
+            let range = range.map_or(self.selection.range(), |range| from_utf16(source, range));
             self.replace_range(range, text.to_owned(), cx)
                 .expect("input range matches the committed source");
         }
@@ -321,6 +311,22 @@ mod tests {
         assert_eq!(to_utf16(text, range), 2..4);
         assert_eq!(from_utf16(text, 4..6).slice(text), Some("\r\n"));
         assert_eq!(from_utf16(text, 100..101), SourceRange::new(text.len(), text.len()));
+    }
+
+    #[test]
+    fn utf16_scalar_ranges_and_grapheme_selections_have_distinct_boundaries() {
+        let source = "👩🏽‍🔬e\u{301}\r\n";
+        for start in 0..source.encode_utf16().count() {
+            let scalar = from_utf16(source, start..start + 1);
+            let adjusted = to_utf16(source, scalar);
+            assert!(adjusted.contains(&start));
+            let character = scalar.slice(source).unwrap();
+            assert_eq!(character.chars().count(), 1);
+            assert_eq!(character.encode_utf16().count(), adjusted.len());
+            let cluster = grapheme_selection(source, scalar).range();
+            assert!(cluster.start <= scalar.start && scalar.end <= cluster.end);
+            assert!(["👩🏽‍🔬", "e\u{301}", "\r\n"].contains(&cluster.slice(source).unwrap()));
+        }
     }
 
     use std::{cell::RefCell, rc::Rc};
@@ -476,6 +482,134 @@ mod tests {
                 assert!(start.top() >= element.top());
                 view.replace_text_in_range(None, "", window, cx);
             }
+        }).unwrap();
+    }
+
+    #[gpui::test]
+    fn explicit_ime_delete_preserves_the_base_character(cx: &mut TestAppContext) {
+        let source = "e\u{301}!";
+        let editor = editor(cx, source);
+        let (events, _subscription) = edits(cx, editor);
+        editor.update(cx, |view, window, cx| {
+            view.replace_text_in_range(Some(1..2), "", window, cx);
+            assert_eq!(view.source(), "e!");
+            view.history(false, cx);
+            assert_eq!(view.source(), source);
+        }).unwrap();
+        let events = events.borrow();
+        assert_eq!(events[0], SourceEdit {
+            range: SourceRange::new(1, 3),
+            replacement: String::new(),
+        });
+        let mut mirror = source.to_owned();
+        for edit in events.iter() {
+            edit.apply_to(&mut mirror).unwrap();
+        }
+        assert_eq!(mirror, source);
+        assert_eq!(events.len(), 2);
+    }
+
+    #[gpui::test]
+    fn explicit_preedit_subrange_preserves_surrounding_text(cx: &mut TestAppContext) {
+        let source = "e!";
+        let editor = editor(cx, source);
+        let (events, _subscription) = edits(cx, editor);
+        for commit in [false, true] {
+            editor.update(cx, |view, window, cx| {
+                view.set_selected_text_range(1..1, window, cx);
+                view.replace_and_mark_text_in_range(None, "\u{301}仮", None, window, cx);
+                assert_eq!(view.marked_text_range(window, cx), Some(1..3));
+                view.replace_and_mark_text_in_range(
+                    Some(1..2), "\u{308}", Some(0..1), window, cx,
+                );
+                assert_eq!(view.input_text(), "e\u{308}仮!");
+                assert_eq!(view.marked_text_range(window, cx), Some(1..2));
+                let selected = view.selected_text_range(false, window, cx).unwrap();
+                assert_eq!(selected.range, 1..2);
+                assert!(!selected.reversed);
+                let mut adjusted = None;
+                let text = view.text_for_range(1..2, &mut adjusted, window, cx).unwrap();
+                assert_eq!((text.as_str(), adjusted), ("\u{308}", Some(1..2)));
+                assert_eq!(view.source(), source);
+            }).unwrap();
+            assert!(events.borrow().is_empty());
+
+            editor.update(cx, |view, window, cx| {
+                view.replace_text_in_range(None, if commit { "\u{303}" } else { "" }, window, cx);
+                assert_eq!(view.marked_text_range(window, cx), None);
+                assert_eq!(view.source(), if commit { "e\u{303}仮!" } else { source });
+                assert_eq!(view.input_text(), view.source());
+            }).unwrap();
+        }
+        assert_eq!(*events.borrow(), [SourceEdit {
+            range: SourceRange::new(1, 1),
+            replacement: "\u{303}仮".into(),
+        }]);
+        editor.update(cx, |view, _, cx| {
+            view.history(false, cx);
+            assert_eq!(view.source(), source);
+        }).unwrap();
+        assert_eq!(events.borrow().len(), 2);
+    }
+
+    #[gpui::test]
+    fn committing_unchanged_source_adds_no_edit_or_undo_entry(cx: &mut TestAppContext) {
+        let source = "e\u{301}!";
+        let editor = editor(cx, source);
+        let (events, _subscription) = edits(cx, editor);
+        editor.update(cx, |view, window, cx| {
+            view.set_selected_text_range(0..2, window, cx);
+            view.replace_and_mark_text_in_range(None, "仮", None, window, cx);
+            assert_eq!(view.input_text(), "仮!");
+            view.replace_text_in_range(None, "e\u{301}", window, cx);
+            assert_eq!(view.marked_text_range(window, cx), None);
+            assert_eq!(view.input_text(), source);
+            view.history(false, cx);
+            assert_eq!(view.source(), source);
+        }).unwrap();
+        assert!(events.borrow().is_empty());
+    }
+
+    #[gpui::test]
+    fn caret_changes_use_the_open_source_layout_before_repaint(cx: &mut TestAppContext) {
+        for (source, at) in [("$x$ tail", 1), ("\\section{Title}\r\nNext", 1)] {
+            let editor = editor(cx, source);
+            editor.update(cx, |view, window, cx| {
+                let element = Bounds::new(point(px(40.), px(30.)), size(px(480.), px(280.)));
+                view.geometry = Some(crate::layout::Geometry {
+                    bounds: element,
+                    layout: Some(Rc::new(view.measure(element.size.width, window))),
+                });
+                view.move_horizontally(true, false, window, cx);
+                assert_eq!(view.selection().head.byte, at);
+                let actual = view.bounds_for_range(at..at, element, window, cx).unwrap();
+                let mut expected = view.measure(element.size.width, window)
+                    .bounds(view.selection().head, at);
+                expected.origin += element.origin;
+                assert_eq!(actual, expected, "{source:?}");
+            }).unwrap();
+        }
+    }
+
+    #[gpui::test]
+    fn successive_arrows_preserve_formula_navigation_before_repaint(cx: &mut TestAppContext) {
+        let source = r"\(x\)\(y\)";
+        let editor = editor(cx, source);
+        editor.update(cx, |view, window, cx| {
+            let element = Bounds::new(point(px(0.), px(0.)), size(px(480.), px(280.)));
+            view.geometry = Some(crate::layout::Geometry {
+                bounds: element,
+                layout: Some(Rc::new(view.measure(element.size.width, window))),
+            });
+            for at in [2, 3, 4, 5, 7] {
+                view.move_horizontally(true, false, window, cx);
+                assert_eq!(view.selection().head.byte, at);
+            }
+            view.set_head(SourcePoint::new(source.len(), Affinity::After), false, cx);
+            view.move_horizontally(false, true, window, cx);
+            let selection = view.selection();
+            assert!(selection.anchor.byte > selection.head.byte);
+            assert_eq!(selection.range().slice(source), Some(r"\(y\)"));
         }).unwrap();
     }
 
