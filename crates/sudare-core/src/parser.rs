@@ -1,4 +1,4 @@
-use std::{cell::{Cell, OnceCell}, ops::Range};
+use std::{cell::{Cell, OnceCell}, collections::HashMap, ops::Range};
 
 use ratex_parser::{Mode, macro_expander::MacroExpander};
 
@@ -12,6 +12,11 @@ use crate::macros::{self, Definition, MacroExpansion, Scopes};
 
 const MAX_NESTING: usize = 64;
 const MACRO_ARGUMENTS: [Argument; 9] = [Argument::Required; 9];
+const OPTIONAL_MACRO_ARGUMENTS: [Argument; 9] = {
+    let mut arguments = MACRO_ARGUMENTS;
+    arguments[0] = Argument::Optional;
+    arguments
+};
 
 const CHECKPOINT_INTERVAL: usize = 128;
 
@@ -370,12 +375,7 @@ impl<'a> Parser<'a> {
             return None;
         }
         let arity = if groups.len() == 3 {
-            let open = groups[1];
-            let close = self.paired_close(open, limit)?;
-            match self.text(self.single_item(open, close)?).as_bytes() {
-                [digit @ b'0'..=b'9'] => usize::from(*digit - b'0'),
-                _ => return None,
-            }
+            self.macro_arity(groups[1], limit)?
         } else {
             0
         };
@@ -400,6 +400,53 @@ impl<'a> Parser<'a> {
         let name = self.text(name);
         let definition = Definition { arity, body: &self.tokens[body] };
         self.scopes.last_mut().expect("macro scope").insert(name, definition);
+    }
+
+    fn macro_arity(&self, open: usize, limit: usize) -> Option<usize> {
+        let close = self.paired_close(open, limit)?;
+        match self.text(self.single_item(open, close)?).as_bytes() {
+            [digit @ b'0'..=b'9'] => Some(usize::from(*digit - b'0')),
+            _ => None,
+        }
+    }
+
+    fn renewal_signature(
+        &self,
+        index: usize,
+        limit: usize,
+    ) -> Option<(&'a str, &'static [Argument], usize)> {
+        use Argument::{Optional, Required};
+
+        let mut name = self.skip_trivia(index + 1, limit);
+        if self.at(name, limit, TokenKind::Star) {
+            name = self.skip_trivia(name + 1, limit);
+        }
+        let (name, after_name) = if self.at(name, limit, TokenKind::OpenBrace) {
+            let close = self.paired_close(name, limit)?;
+            (self.single_item(name, close)?, close + 1)
+        } else {
+            (name, name + 1)
+        };
+        if !self.at(name, limit, TokenKind::ControlWord) {
+            return None;
+        }
+        let (groups, end) = self
+            .scan_arguments(after_name, limit, &[Optional, Optional, Required])
+            .ok()?;
+        let arity = if groups.len() > 1 {
+            self.macro_arity(groups[0], limit)?
+        } else {
+            0
+        };
+        let arguments = if groups.len() == 3 {
+            if arity == 0 {
+                return None;
+            }
+            &OPTIONAL_MACRO_ARGUMENTS[..arity]
+        } else {
+            &MACRO_ARGUMENTS[..arity]
+        };
+        Some((self.text(name), arguments, end))
     }
 
     fn single_item(&self, open: usize, close: usize) -> Option<usize> {
@@ -590,6 +637,8 @@ impl<'a> Parser<'a> {
         use MathKind::*;
         use TokenKind::*;
 
+        // Unsupported renewals still determine which delimiters belong to their arguments.
+        let mut boundary_signatures = HashMap::new();
         while index < limit {
             match self.tokens[index].kind {
                 Dollar if math == InlineDollar => return Some((index, index + 1)),
@@ -607,12 +656,20 @@ impl<'a> Parser<'a> {
                         (_, "\\newcommand" | "\\renewcommand") => {
                             if let Some((name, arity, body, end)) = self.scan_definition(index, limit) {
                                 self.bind(name, arity, body);
+                                boundary_signatures.remove(self.text(name));
+                                end
+                            } else if name == "\\renewcommand" {
+                                let (name, arguments, end) = self.renewal_signature(index, limit)?;
+                                boundary_signatures.insert(name, arguments);
                                 end
                             } else {
                                 self.unknown_definition_end(index, limit)?
                             }
                         }
-                        _ => self.protected_command_end(index, limit, true)?,
+                        _ => match boundary_signatures.get(name) {
+                            Some(arguments) => self.protected_arguments_end(index, limit, arguments)?,
+                            None => self.protected_command_end(index, limit, true)?,
+                        },
                     };
                 }
                 OpenBrace => index = self.paired_close(index, limit)? + 1,
@@ -634,6 +691,15 @@ impl<'a> Parser<'a> {
         } else {
             return self.unknown_arguments(index + 1, limit);
         };
+        self.protected_arguments_end(index, limit, arguments)
+    }
+
+    fn protected_arguments_end(
+        &self,
+        index: usize,
+        limit: usize,
+        arguments: &[Argument],
+    ) -> Option<usize> {
         match self.scan_arguments(index + 1, limit, arguments) {
             Ok((_, end)) | Err((end, DiagnosticKind::MissingArgument)) => Some(end),
             Err(_) => None,

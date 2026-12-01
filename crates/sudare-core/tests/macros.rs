@@ -239,3 +239,29 @@ fn replacement_can_take_group_arguments_from_its_callers_remaining_tokens() {
     assert!(snapshot.diagnostics().is_empty());
     assert_eq!(spelling(source, &snapshot.expansions()[0]), "x");
 }
+
+
+#[test]
+fn unsupported_renewal_uses_the_new_signature_only_within_the_formula() {
+    for body in [
+        r"\renewcommand{\foo}[1][0]{y}\foo[$] z",
+        r"\renewcommand*\foo[2][0]{#2}\foo[{$}]{$} z",
+        r"\renewcommand*{\foo}{y}\foo[ z",
+    ] {
+        let formula = format!("${body}$");
+        let source = format!(r"\newcommand{{\foo}}{{x}}{formula} tail $\foo$");
+        let snapshot = Snapshot::parse(source.clone());
+        assert_eq!(snapshot.source(), source);
+        let formulas: Vec<_> = snapshot.nodes().iter()
+            .filter(|node| node.math_spans().is_some())
+            .collect();
+        assert_eq!(formulas.len(), 2, "{source}");
+        assert_eq!(formulas[0].span.slice(&source), Some(formula.as_str()));
+        assert!(!formulas[0].math_has_supported_syntax());
+        assert!(formulas[1].math_has_supported_syntax());
+        assert_eq!(snapshot.diagnostics().len(), 1);
+        assert_eq!(snapshot.diagnostics()[0].kind, DiagnosticKind::InvalidMacroDefinition);
+        assert_eq!(snapshot.expansions().len(), 1);
+        assert_eq!(spelling(&source, &snapshot.expansions()[0]), "x");
+    }
+}
