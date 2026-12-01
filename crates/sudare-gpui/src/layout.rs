@@ -112,21 +112,22 @@ impl Element for DocumentElement {
     ) {
         let view = self.view.read(cx);
         let focused = view.focus.is_focused(window);
-        let selection = view.selection;
+        let selection = view.input_selection();
+        let marked = view.composition.as_ref().map(|mark| mark.marked);
         let focus = view.focus.clone();
         if focused {
             window.handle_input(&focus, ElementInputHandler::new(bounds, self.view.clone()), cx);
         }
-        layout.paint(bounds.origin, selection, focused, window, cx);
+        layout.paint(bounds.origin, selection, marked, focused, window, cx);
         self.view.update(cx, |view, _| {
-            view.geometry = Some(Geometry { origin: bounds.origin, layout: layout.clone() });
+            view.geometry = Some(Geometry { bounds, layout: Some(layout.clone()) });
         });
     }
 }
 
 pub(crate) struct Geometry {
-    pub origin: Point<Pixels>,
-    pub layout: Rc<DocumentLayout>,
+    pub bounds: Bounds<Pixels>,
+    pub layout: Option<Rc<DocumentLayout>>,
 }
 
 pub(crate) struct DocumentLayout {
@@ -243,7 +244,7 @@ impl Fragment {
 }
 
 impl DocumentLayout {
-    fn new(parts: &[Part], width: Pixels, wrap: bool, window: &Window) -> Self {
+    pub(crate) fn new(parts: &[Part], width: Pixels, wrap: bool, window: &Window) -> Self {
         let mut flow = Flow { rows: vec![Row::new(0)], width, wrap, block_end: false };
         let mut fonts = GlyphFonts::default();
         for part in parts {
@@ -310,7 +311,7 @@ impl DocumentLayout {
     pub(crate) fn bounds(&self, at: SourcePoint, end: usize) -> Bounds<Pixels> {
         let row = &self.rows[self.row_for_point(at)];
         let start_x = row.x_for(at.byte);
-        let end_x = row.x_for(end);
+        let end_x = row.x_for(end.min(row.end));
         Bounds::new(
             point(start_x.min(end_x), row.top),
             size((end_x - start_x).abs().max(px(1.)), row.height()),
@@ -329,6 +330,7 @@ impl DocumentLayout {
         &self,
         origin: Point<Pixels>,
         selection: Selection,
+        marked: Option<SourceRange>,
         focused: bool,
         window: &mut Window,
         cx: &mut App,
@@ -374,10 +376,25 @@ impl DocumentLayout {
                     }
                     Content::Math { formula, .. } => formula.paint(point(x, top), window, cx),
                 }
+                if let Some(mark) = marked {
+                    let start = mark.start.max(fragment.span.start);
+                    let end = mark.end.min(fragment.span.end);
+                    if start < end {
+                        let from = fragment.x_for(start);
+                        let to = fragment.x_for(end);
+                        window.paint_quad(fill(
+                            Bounds::new(
+                                point(x + from.min(to), baseline + px(2.)),
+                                size((to - from).abs().max(px(1.)), px(1.)),
+                            ),
+                            rgb(0x1b548d),
+                        ));
+                    }
+                }
             }
         }
 
-        if focused && selected.start == selected.end {
+        if focused && (selected.start == selected.end || marked.is_some()) {
             let mut cursor = self.bounds(selection.head, selection.head.byte);
             cursor.origin += origin;
             window.paint_quad(fill(cursor, rgb(0x1b548d)));

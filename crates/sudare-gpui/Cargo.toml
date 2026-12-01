@@ -14,3 +14,6 @@ ratex-types = "=0.1.16"
 sudare-core = { path = "../sudare-core" }
 ttf-parser = "0.25"
 unicode-segmentation = "1.12"
+
+[dev-dependencies]
+gpui = { package = "gpui-pre", version = "=0.3.12", default-features = false, features = ["test-support"] }

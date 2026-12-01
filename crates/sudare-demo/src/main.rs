@@ -1,5 +1,6 @@
 use gpui_kit::{
-    Bounds, Context, Entity, Focusable, MouseButton, Render, Subscription, TitlebarOptions, Window,
+    Bounds, Context, Entity, EntityInputHandler, Focusable, MouseButton, Render, Subscription,
+    TitlebarOptions, Window,
     WindowBounds, WindowOptions, application, div, prelude::*, px, rgb, size,
 };
 use sudare_gpui::{SourceEdit, SudaRe, SudaReOptions, ViewMode};
@@ -16,7 +17,7 @@ struct Demo {
 }
 
 impl Demo {
-    fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
+    fn new(window: &mut Window, cx: &mut Context<Self>, ime_sample: bool) -> Self {
         let editor = cx.new(|cx| SudaRe::new(SAMPLE.into(), SudaReOptions::default(), cx));
         let edits = cx.subscribe(&editor, |demo: &mut Self, editor, edit: &SourceEdit, cx| {
             demo.edit_count += 1;
@@ -31,6 +32,14 @@ impl Demo {
         });
         let focus = editor.read(cx).focus_handle(cx);
         window.focus(&focus, cx);
+        if ime_sample {
+            let start = SAMPLE.find("Fractions").expect("synthetic heading");
+            let start = SAMPLE[..start].encode_utf16().count();
+            editor.update(cx, |view, cx| {
+                view.set_selected_text_range(start..start + "Fractions".len(), window, cx);
+                view.replace_and_mark_text_in_range(None, "ぶんすう", Some(2..4), window, cx);
+            });
+        }
         Self {
             editor,
             mirror: SAMPLE.into(),
@@ -109,7 +118,8 @@ impl Render for Demo {
 }
 
 fn main() {
-    application().run(|cx| {
+    let ime_sample = std::env::args().any(|arg| arg == "--ime-sample");
+    application().run(move |cx| {
         let bounds = Bounds::centered(None, size(px(800.), px(575.)), cx);
         cx.open_window(
             WindowOptions {
@@ -120,7 +130,7 @@ fn main() {
                 }),
                 ..Default::default()
             },
-            |window, cx| cx.new(|cx| Demo::new(window, cx)),
+            |window, cx| cx.new(|cx| Demo::new(window, cx, ime_sample)),
         )
         .expect("open the SudaRe demo window");
         cx.activate(true);

@@ -7,14 +7,15 @@ mod projection;
 
 use gpui_kit::{
     App, ClipboardItem, Context, CursorStyle, EventEmitter, FocusHandle, Focusable, Global,
-    KeyDownEvent, MouseButton, MouseDownEvent, MouseMoveEvent, Pixels, Render, Window, div,
+    KeyDownEvent, MouseButton, MouseDownEvent, MouseMoveEvent, Pixels, Render, Subscription, Window, div,
     prelude::*, px, rgb,
 };
 
 pub use sudare_core::{Affinity, EditError, Selection, SourceEdit, SourcePoint, SourceRange};
 use sudare_core::EditBuffer;
 
-use layout::{DocumentElement, Geometry};
+use layout::{DocumentElement, DocumentLayout, Geometry};
+use input::Composition;
 
 /// Selects approximate typesetting or a verbatim view of the full source.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -48,7 +49,9 @@ pub struct SudaRe {
     mode: ViewMode,
     options: SudaReOptions,
     selection: Selection,
+    composition: Option<Composition>,
     focus: FocusHandle,
+    blur: Option<Subscription>,
     geometry: Option<Geometry>,
     dragging: bool,
     desired_x: Option<Pixels>,
@@ -66,7 +69,9 @@ impl SudaRe {
             mode: ViewMode::Mixed,
             options,
             selection: collapsed(SourcePoint::new(0, Affinity::Before)),
+            composition: None,
             focus: cx.focus_handle(),
+            blur: None,
             geometry: None,
             dragging: false,
             desired_x: None,
@@ -95,6 +100,7 @@ impl SudaRe {
 
     /// Installs a host document, resets selection and history, and emits no edit event.
     pub fn replace_document(&mut self, source: String, cx: &mut Context<Self>) {
+        self.composition = None;
         self.buffer.replace_document(source);
         self.selection = collapsed(SourcePoint::new(0, Affinity::Before));
         self.geometry = None;
@@ -111,7 +117,9 @@ impl SudaRe {
         cx: &mut Context<Self>,
     ) -> Result<(), EditError> {
         let end = range.start.saturating_add(replacement.len());
-        if let Some(event) = self.buffer.apply(SourceEdit { range, replacement })? {
+        let event = self.buffer.apply(SourceEdit { range, replacement })?;
+        self.cancel_composition(cx);
+        if let Some(event) = event {
             self.geometry = None;
             cx.emit(event);
         }
@@ -144,10 +152,10 @@ impl SudaRe {
             return;
         }
 
-        let formula_entry = self.geometry.as_ref().and_then(|geometry| {
+        let formula_entry = self.painted_layout().and_then(|layout| {
             self.buffer.snapshot().nodes().iter().find_map(|node| {
                 let next = projection::math_step(node, self.selection, forward, extend)?;
-                geometry.layout.has_formula(node.span).then_some(next)
+                layout.has_formula(node.span).then_some(next)
             })
         });
         let point = formula_entry.unwrap_or_else(|| self.adjacent(self.selection.head, forward));
@@ -163,8 +171,8 @@ impl SudaRe {
     }
 
     fn move_vertically(&mut self, down: bool, extend: bool, cx: &mut Context<Self>) {
-        let next = self.geometry.as_ref().and_then(|geometry| {
-            geometry.layout.move_vertically(self.selection.head, down, self.desired_x, extend)
+        let next = self.painted_layout().and_then(|layout| {
+            layout.move_vertically(self.selection.head, down, self.desired_x, extend)
         });
         if let Some((point, x)) = next {
             self.set_head(point, extend, cx);
@@ -189,6 +197,9 @@ impl SudaRe {
     }
 
     fn history(&mut self, redo: bool, cx: &mut Context<Self>) {
+        if self.cancel_composition(cx) {
+            return;
+        }
         let event = if redo { self.buffer.redo() } else { self.buffer.undo() };
         if let Some(event) = event {
             self.geometry = None;
@@ -205,6 +216,14 @@ impl SudaRe {
         let key = event.keystroke.key.as_str();
         let modifiers = event.keystroke.modifiers;
         let extend = modifiers.shift;
+        if self.composition.is_some() {
+            if key == "escape" || ((modifiers.control || modifiers.platform) && matches!(key, "z" | "y")) {
+                self.cancel_composition(cx);
+                window.notify_text_input_changed(&self.focus);
+                cx.stop_propagation();
+            }
+            return;
+        }
         if (modifiers.control || modifiers.platform) && !modifiers.alt {
             match key {
                 "a" => {
@@ -243,10 +262,10 @@ impl SudaRe {
                 "up" => self.move_vertically(false, extend, cx),
                 "down" => self.move_vertically(true, extend, cx),
                 "home" | "end" => {
-                    if let Some(geometry) = &self.geometry {
-                        let caret = geometry.layout.bounds(self.selection.head, self.selection.head.byte);
+                    if let Some(layout) = self.painted_layout() {
+                        let caret = layout.bounds(self.selection.head, self.selection.head.byte);
                         let x = if key == "home" { px(-1.) } else { px(f32::MAX) };
-                        let point = geometry.layout.point_at(gpui_kit::point(x, caret.top()), true);
+                        let point = layout.point_at(gpui_kit::point(x, caret.top()), true);
                         self.set_head(point, extend, cx);
                     }
                 }
@@ -271,16 +290,22 @@ impl SudaRe {
         self.dragging = true;
         if let Some(geometry) = &self.geometry {
             let extend = event.modifiers.shift;
-            let point = geometry.layout.point_at(event.position - geometry.origin, extend);
+            let point = self.locate(geometry, event.position, extend, window);
+            let point = self.composition.as_ref().map_or(point, |mark| mark.to_source(point));
+            self.cancel_composition(cx);
             self.set_head(point, extend, cx);
             window.notify_text_selection_changed(&self.focus);
+        } else if self.cancel_composition(cx) {
+            window.notify_text_input_changed(&self.focus);
         }
     }
 
     fn mouse_move(&mut self, event: &MouseMoveEvent, window: &mut Window, cx: &mut Context<Self>) {
         if self.dragging && event.pressed_button == Some(MouseButton::Left) {
             if let Some(geometry) = &self.geometry {
-                let point = geometry.layout.point_at(event.position - geometry.origin, true);
+                let point = self.locate(geometry, event.position, true, window);
+                let point = self.composition.as_ref().map_or(point, |mark| mark.to_source(point));
+                self.cancel_composition(cx);
                 self.set_head(point, true, cx);
                 window.notify_text_selection_changed(&self.focus);
             }
@@ -300,14 +325,58 @@ impl Focusable for SudaRe {
 
 impl EventEmitter<SourceEdit> for SudaRe {}
 
-impl Render for SudaRe {
-    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let parts = projection::parts(
+impl SudaRe {
+    fn painted_layout(&self) -> Option<&DocumentLayout> {
+        self.geometry.as_ref()?.layout.as_deref()
+    }
+
+    fn invalidate_layout(&mut self) {
+        if let Some(geometry) = &mut self.geometry {
+            geometry.layout = None;
+        }
+    }
+
+    fn measure(&self, width: Pixels, window: &Window) -> DocumentLayout {
+        DocumentLayout::new(&self.display_parts(), width, self.options.wrap, window)
+    }
+
+    fn locate(
+        &self,
+        geometry: &Geometry,
+        position: gpui_kit::Point<Pixels>,
+        extend: bool,
+        window: &Window,
+    ) -> SourcePoint {
+        let position = position - geometry.bounds.origin;
+        if let Some(layout) = &geometry.layout {
+            layout.point_at(position, extend)
+        } else {
+            self.measure(geometry.bounds.size.width, window).point_at(position, extend)
+        }
+    }
+
+    fn display_parts(&self) -> Vec<projection::Part> {
+        let mut parts = projection::parts(
             self.buffer.snapshot(),
             self.selection,
             self.mode == ViewMode::Mixed,
             self.options.math_preview,
+            self.composition.as_ref().map(|mark| mark.source_range),
         );
+        if let Some(mark) = &self.composition {
+            projection::splice(&mut parts, mark, self.selection.head.affinity);
+        }
+        parts
+    }
+}
+
+impl Render for SudaRe {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        if self.blur.is_none() {
+            self.blur = Some(cx.on_blur(&self.focus, window, |view, _, cx| {
+                view.cancel_composition(cx);
+            }));
+        }
         div()
             .id("sudare")
             .size_full()
@@ -321,6 +390,10 @@ impl Render for SudaRe {
             .on_mouse_move(cx.listener(Self::mouse_move))
             .on_mouse_up(MouseButton::Left, cx.listener(|view, _, _, _| view.dragging = false))
             .on_mouse_up_out(MouseButton::Left, cx.listener(|view, _, _, _| view.dragging = false))
-            .child(DocumentElement { view: cx.entity(), parts: parts.into(), wrap: self.options.wrap })
+            .child(DocumentElement {
+                view: cx.entity(),
+                parts: self.display_parts().into(),
+                wrap: self.options.wrap,
+            })
     }
 }

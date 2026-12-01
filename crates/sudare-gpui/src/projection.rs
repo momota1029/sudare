@@ -1,5 +1,6 @@
 use std::borrow::Cow;
 
+use crate::input::Composition;
 use sudare_core::{
     Affinity, HeadingLevel, MathKind, MathSpans, Node, NodeKind, Selection, Side, Snapshot,
     SourcePoint, SourceRange,
@@ -37,7 +38,13 @@ fn active(span: SourceRange, selection: Selection) -> bool {
     contains(span, selection.head) || contains(span, selection.anchor)
 }
 
-pub(crate) fn parts(snapshot: &Snapshot, selection: Selection, mixed: bool, math_preview: bool) -> Vec<Part> {
+pub(crate) fn parts(
+    snapshot: &Snapshot,
+    selection: Selection,
+    mixed: bool,
+    math_preview: bool,
+    edit: Option<SourceRange>,
+) -> Vec<Part> {
     let source = snapshot.source();
     let mut parts = Vec::new();
     if !mixed {
@@ -48,7 +55,13 @@ pub(crate) fn parts(snapshot: &Snapshot, selection: Selection, mixed: bool, math
     }
 
     for node in snapshot.nodes() {
-        let opened = active(node.span, selection);
+        let opened = active(node.span, selection) || edit.is_some_and(|edit| {
+            if edit.start == edit.end {
+                contains(node.span, SourcePoint::new(edit.start, selection.head.affinity))
+            } else {
+                edit.start < node.span.end && node.span.start < edit.end
+            }
+        });
         match node.kind {
             NodeKind::Heading(level) if !opened => {
                 let title = node.heading_title().unwrap_or(node.span);
@@ -82,6 +95,56 @@ pub(crate) fn parts(snapshot: &Snapshot, selection: Selection, mixed: bool, math
         }
     }
     parts
+}
+
+// Keep the committed syntax projection while substituting the temporary input and
+// switching its layout spans to temporary text coordinates.
+pub(crate) fn splice(parts: &mut Vec<Part>, mark: &Composition, affinity: Affinity) {
+    let range = mark.source_range;
+    let replacement = mark.replacement();
+    let owner = parts.iter().position(|part| {
+        matches!(part.kind, PartKind::Text(_)) && if range.start == range.end {
+            contains(part.span, SourcePoint::new(range.start, affinity))
+        } else {
+            part.span.start < range.end && range.start < part.span.end
+        }
+    });
+    let shift = |byte| mark.visible_range.end + (byte - range.end);
+    let mut index = 0;
+    parts.retain_mut(|part| {
+        let is_owner = owner == Some(index);
+        index += 1;
+        if is_owner {
+            let start = range.start.saturating_sub(part.span.start);
+            let end = range.end.min(part.span.end) - part.span.start;
+            part.text.replace_range(start..end, replacement);
+            part.span.start = part.span.start.min(range.start);
+            part.span.end = part.span.start + part.text.len();
+        } else if part.span.end <= range.start {
+            return true;
+        } else if part.span.start >= range.end {
+            part.span = SourceRange::new(shift(part.span.start), shift(part.span.end));
+            if let PartKind::Math { spans, .. } = &mut part.kind {
+                spans.whole = part.span;
+                spans.body = SourceRange::new(shift(spans.body.start), shift(spans.body.end));
+            }
+        } else if part.span.end > range.end {
+            part.text.drain(..range.end - part.span.start);
+            part.span = SourceRange::new(mark.visible_range.end, shift(part.span.end));
+        } else {
+            return false;
+        }
+        true
+    });
+    if owner.is_none() {
+        let index = parts.partition_point(|part| part.span.end <= range.start);
+        parts.insert(index, Part {
+            span: mark.visible_range,
+            text: replacement.to_owned(),
+            kind: PartKind::Text(TextStyle::Prose),
+            block: false,
+        });
+    }
 }
 
 fn push_text(
@@ -192,18 +255,18 @@ mod tests {
     fn heading_and_formula_open_with_their_original_spelling() {
         let source = "\\subsection*[Short]{A heading}\r\nText \\(\\frac{1}{2}\\) after";
         let snapshot = Snapshot::parse(source.into());
-        let closed = parts(&snapshot, caret(source.len(), Affinity::After), true, true);
+        let closed = parts(&snapshot, caret(source.len(), Affinity::After), true, true, None);
         assert_eq!(closed[0].text, "A heading");
         let formula = closed.iter().find(|part| matches!(part.kind, PartKind::Math { .. })).unwrap();
         assert_eq!(formula.text, "\\(\\frac{1}{2}\\)");
-        let opened = parts(&snapshot, caret(3, Affinity::After), true, true);
+        let opened = parts(&snapshot, caret(3, Affinity::After), true, true, None);
         assert_eq!(opened[0].text, "\\subsection*[Short]{A heading}");
 
-        let opened = parts(&snapshot, caret(formula.span.start + 2, Affinity::After), true, true);
+        let opened = parts(&snapshot, caret(formula.span.start + 2, Affinity::After), true, true, None);
         assert!(opened.iter().any(|part| {
             matches!(part.kind, PartKind::Text(TextStyle::Source)) && part.text == formula.text
         }));
-        let literal = parts(&snapshot, caret(0, Affinity::Before), false, true);
+        let literal = parts(&snapshot, caret(0, Affinity::Before), false, true, None);
         assert_eq!(literal[0].text, source);
     }
 
@@ -228,7 +291,7 @@ mod tests {
             r" $\foo$",
         );
         let snapshot = Snapshot::parse(source.into());
-        let parts = parts(&snapshot, caret(0, Affinity::Before), true, true);
+        let parts = parts(&snapshot, caret(0, Affinity::Before), true, true, None);
         let bodies: Vec<_> = parts.iter().filter_map(|part| match &part.kind {
             PartKind::Math { body, .. } => Some(body.as_str()),
             _ => None,
@@ -241,7 +304,7 @@ mod tests {
     fn macros_feed_preview_but_unsupported_math_stays_source() {
         let source = "\\newcommand{\\sq}[1]{#1^2}\n$\\sq{x}$ $\\unknown{x}$";
         let snapshot = Snapshot::parse(source.into());
-        let parts = parts(&snapshot, caret(0, Affinity::Before), true, true);
+        let parts = parts(&snapshot, caret(0, Affinity::Before), true, true, None);
         assert!(parts.iter().any(|part| {
             matches!(&part.kind, PartKind::Math { body, .. } if body == "x^2")
                 && part.text == "$\\sq{x}$"
