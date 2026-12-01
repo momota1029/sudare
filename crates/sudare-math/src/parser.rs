@@ -18,6 +18,15 @@ pub enum Variant {
     Bold,
 }
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum MatrixKind {
+    Plain,
+    Parentheses,
+    Brackets,
+    Bars,
+    Cases,
+    Aligned,
+}
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Accent {
     Hat,
     Bar,
@@ -32,6 +41,9 @@ pub enum Accent {
 }
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Kind {
+    Matrix(MatrixKind),
+    MatrixRow,
+    MatrixCell,
     Row,
     Group,
     Syntax,
@@ -314,6 +326,7 @@ impl Parser<'_> {
                     )],
                 )
             }
+            "\\begin" => return self.matrix(start),
             "\\text" => return self.text_group(start),
             "\\sin" | "\\cos" | "\\log" | "\\lim" => {
                 let name = match text.as_str() {
@@ -409,6 +422,102 @@ impl Parser<'_> {
             children,
         ))
     }
+    fn environment_name(&mut self) -> Result<String, Error> {
+        self.trivia();
+        if self.text() != "{" {
+            return Err(self.error("environment name requires braces"));
+        }
+        self.pos += 1;
+        let start = self.start();
+        while !matches!(self.text(), "" | "}") {
+            if !self
+                .text()
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || c == '*')
+            {
+                return Err(self.error("unsupported environment name"));
+            }
+            self.pos += 1;
+        }
+        let name = self.source[start..self.start()].to_owned();
+        if self.text() != "}" {
+            return Err(self.error("unclosed environment name"));
+        }
+        self.pos += 1;
+        Ok(name)
+    }
+
+    fn matrix(&mut self, start: usize) -> Result<Node, Error> {
+        let name = self.environment_name()?;
+        let kind = match name.as_str() {
+            "matrix" => MatrixKind::Plain,
+            "pmatrix" => MatrixKind::Parentheses,
+            "bmatrix" => MatrixKind::Brackets,
+            "vmatrix" => MatrixKind::Bars,
+            "cases" => MatrixKind::Cases,
+            "aligned" => MatrixKind::Aligned,
+            _ => return Err(self.error("unsupported environment")),
+        };
+        let mut rows = vec![];
+        let mut row_start = self.start();
+        let mut cells = vec![];
+        loop {
+            let cell_start = self.start();
+            let mut atoms = vec![];
+            loop {
+                self.trivia();
+                if matches!(self.text(), "" | "&" | "\\\\" | "\\end") {
+                    break;
+                }
+                atoms.push(self.atom_with_scripts()?);
+            }
+            let cell_end = self.start();
+            cells.push(Node::branch(
+                Kind::MatrixCell,
+                SourceRange::new(cell_start, cell_end),
+                atoms,
+            ));
+            if cells.len() > 64 || rows.len() > 128 {
+                return Err(self.error("matrix size limit"));
+            }
+            if self.text() == "&" {
+                self.pos += 1;
+                continue;
+            }
+            rows.push(Node::branch(
+                Kind::MatrixRow,
+                SourceRange::new(row_start, cell_end),
+                std::mem::take(&mut cells),
+            ));
+            match self.text() {
+                "\\\\" => {
+                    self.pos += 1;
+                    row_start = self.start();
+                    // A final row separator does not create an extra empty row.
+                    self.trivia();
+                    if self.text() == "[" {
+                        return Err(self.error("optional row spacing unsupported"));
+                    }
+                    if self.text() != "\\end" {
+                        continue;
+                    }
+                }
+                "\\end" => {}
+                _ => return Err(self.error("unclosed environment")),
+            }
+            self.pos += 1;
+            if self.environment_name()? != name {
+                return Err(self.error("mismatched environment"));
+            }
+            break;
+        }
+        Ok(Node::branch(
+            Kind::Matrix(kind),
+            SourceRange::new(start, self.consumed()),
+            rows,
+        ))
+    }
+
     fn text_group(&mut self, start: usize) -> Result<Node, Error> {
         self.trivia();
         if self.text() != "{" {

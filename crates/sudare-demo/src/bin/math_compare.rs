@@ -36,6 +36,14 @@ const SAMPLES: &[&str] = &[
     r"\sin x+\cos x+\log x",
     r"\lim_{x\to0}\frac{\sin x}{x}=1",
     r"\text{if }x\in A\quad x\,y\!z",
+    r"\begin{matrix}a+b&c\\d&e\end{matrix}",
+    r"\begin{pmatrix}a&b\\c&d\end{pmatrix}",
+    r"\begin{bmatrix}\frac{a}{b}&x\\y&\sqrt{z}\end{bmatrix}",
+    r"\begin{vmatrix}a&b\\c&d\end{vmatrix}",
+    r"f(x)=\begin{cases}x^2&\text{if }x>0\\0&\text{otherwise}\end{cases}",
+    r"\begin{aligned}a&=b+c\\xyz&=d\end{aligned}",
+    r"\begin{pmatrix}\begin{matrix}a\\b\end{matrix}&c\\d&e\end{pmatrix}",
+    r"\begin{bmatrix}a&b\\c&d\\e&f\\g&h\end{bmatrix}",
 ];
 struct Compare {
     rows: Vec<(Entity<SelectableMath>, Entity<SelectableMath>)>,

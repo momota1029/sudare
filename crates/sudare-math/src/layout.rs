@@ -1,6 +1,7 @@
-use crate::{Accent, Class, Error, Kind, Node, SourceRange, Variant};
+use crate::{Accent, Class, Error, Kind, MatrixKind, Node, SourceRange, Variant};
 use ratex_font::{FontId, get_char_metrics, get_global_metrics};
 mod accents;
+mod matrix;
 mod stretch;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
@@ -217,7 +218,7 @@ fn class(n: &Node) -> Class {
     match n.kind {
         Kind::Symbol(_, c) => c,
         Kind::Operator(..) => Class::Op,
-        Kind::Fraction | Kind::Delimited => Class::Inner,
+        Kind::Fraction | Kind::Delimited | Kind::Matrix(_) => Class::Inner,
         Kind::Scripts { .. } | Kind::Style(_) => {
             n.semantic_children().next().map_or(Class::Ord, class)
         }
@@ -225,6 +226,9 @@ fn class(n: &Node) -> Class {
     }
 }
 fn build(n: &Node, style: Style) -> Result<BoxNode, Error> {
+    if let Kind::Matrix(kind) = n.kind {
+        return matrix::build_matrix(n, kind, style);
+    }
     let s = style.scale();
     let m = get_global_metrics(style.level);
     if let Kind::Space(mu) = n.kind {

@@ -75,3 +75,16 @@ text は braces の中の文字と空白、入れ子 braces、基本的な escap
 未対応 command や glyph は式全体を fallback へ戻す。
 thin/medium/thick/negative thin space、quad/qquad/enspace と escaped space を
 元の byte range を持つ非描画 box とする。明示 glue を挟んでも Bin の再分類は維持する。
+
+## 第2段階: 行列
+
+matrix/pmatrix/bmatrix/vmatrix/cases/aligned を環境ノードとして扱う。
+& と行区切りは非描画 Syntax として残し、各 cell と row が元ソースを分割する。
+cell → row → 環境全体へ選択が広がり、begin/end も最後の範囲に含む。
+列幅は全行で共有し、matrix は中央、cases は左、aligned は右/左を交互に揃える。
+matrix の本文は text style、aligned は display style。行 strut は
+0.84em/0.36em、cases は1.2倍、aligned は行間0.3emを加える。
+任意 array preamble、optional row skip、multicolumn は fallback。
+列は非連続のソース範囲になるため、既存の単一 SourceRange の選択では
+列全体の同時選択は提供しない。セルと行の構造選択、および各列の位置での
+hit test を検証する。

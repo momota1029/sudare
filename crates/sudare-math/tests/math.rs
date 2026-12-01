@@ -120,7 +120,7 @@ fn superscript_only_and_pre_edit_document_byte_range() {
 fn unsupported_and_malformed_fall_back() {
     for s in [
         r"\unknown{x}",
-        r"\begin{matrix}a&b\end{matrix}",
+        r"\begin{array}{cc}a&b\end{array}",
         r"\sqrt[3]{x}",
         r"\hat",
         r"\frac{a}",
@@ -443,4 +443,97 @@ fn text_and_limit_nodes_have_selection_ranges() {
             .range(&b),
         Some(range)
     );
+}
+
+#[test]
+fn matrix_cells_rows_and_environment_partition_source() {
+    for env in [
+        "matrix", "pmatrix", "bmatrix", "vmatrix", "cases", "aligned",
+    ] {
+        let src = format!(r"\begin{{{env}}}α+β&\frac{{a}}{{b}}\\c&d\end{{{env}}}");
+        let n = parse(&src).unwrap();
+        partition(&n, &src);
+        assert_eq!(
+            n.leaves()
+                .iter()
+                .map(|r| r.slice(&src).unwrap())
+                .collect::<String>(),
+            src
+        );
+        let b = layout(&n, true).unwrap();
+        boxes(&n, &b);
+        let matrix = &b.children[0];
+        let rows: Vec<_> = matrix
+            .children
+            .iter()
+            .filter(|c| c.kind == Kind::MatrixRow)
+            .collect();
+        assert_eq!(rows.len(), 2);
+        assert!(rows[0].rect.y + rows[0].rect.height <= rows[1].rect.y + 1e-8);
+        let cells: Vec<_> = rows[0]
+            .children
+            .iter()
+            .filter(|c| c.kind == Kind::MatrixCell)
+            .collect();
+        assert_eq!(cells.len(), 2);
+        let mut sel = Selection::from_path(&b, path_for(&b, cells[0].span).unwrap()).unwrap();
+        assert_eq!(sel.range(&b).unwrap().slice(&src), Some("α+β"));
+        assert!(sel.grow(&b));
+        assert_eq!(sel.range(&b), Some(rows[0].span));
+        assert!(sel.grow(&b));
+        assert_eq!(sel.range(&b), Some(matrix.span));
+        assert_eq!(sel.range(&b).unwrap().slice(&src), Some(src.as_str()));
+    }
+    for src in [
+        r"\begin{matrix}&a\\b&\end{matrix}",
+        r"\begin{pmatrix}\begin{matrix}a\\b\end{matrix}&c\end{pmatrix}",
+        r"\begin{matrix}a\\\end{matrix}",
+    ] {
+        let n = parse(src).unwrap();
+        partition(&n, src);
+        boxes(&n, &layout(&n, true).unwrap());
+    }
+    for src in [
+        r"\begin{matrix}a\end{pmatrix}",
+        r"\begin{matrix}a",
+        r"\begin{array}{cc}a&b\end{array}",
+        r"a&b",
+        r"\begin{matrix}a\\[2pt]b\end{matrix}",
+    ] {
+        assert!(parse(src).is_err(), "{src}");
+    }
+}
+
+#[test]
+fn aligned_columns_share_relation_positions_and_hit_cells() {
+    let src = r"\begin{aligned}a&=b+c\\xyz&=d\end{aligned}";
+    let b = layout(&parse(src).unwrap(), true).unwrap();
+    let matrix = &b.children[0];
+    let rows: Vec<_> = matrix
+        .children
+        .iter()
+        .filter(|c| c.kind == Kind::MatrixRow)
+        .collect();
+    fn cells(row: &BoxNode) -> Vec<&BoxNode> {
+        row.children
+            .iter()
+            .filter(|c| c.kind == Kind::MatrixCell)
+            .collect()
+    }
+    let first = cells(rows[0]);
+    let second = cells(rows[1]);
+    assert!((first[0].rect.x + first[0].width - second[0].rect.x - second[0].width).abs() < 1e-8);
+    assert!((first[1].rect.x - second[1].rect.x).abs() < 1e-8);
+    for row in rows {
+        for cell in row.children.iter().filter(|c| c.kind == Kind::MatrixCell) {
+            let target = cell
+                .children
+                .iter()
+                .find(|c| matches!(c.kind, Kind::Symbol(..)))
+                .unwrap();
+            let r = target.rect;
+            let hit = Selection::hit(&b, r.x + r.width / 2., r.y + r.height / 2.).unwrap();
+            assert_eq!(hit.range(&b), Some(target.span));
+        }
+    }
 }
