@@ -3,7 +3,7 @@ use gpui_kit::{
     TitlebarOptions, Window,
     WindowBounds, WindowOptions, application, div, prelude::*, px, rgb, size,
 };
-use sudare_gpui::{SourceEdit, SudaRe, SudaReOptions, ViewMode};
+use sudare_gpui::{SourceEdit, SudaRe, SudaReOptions, Theme, ViewMode};
 
 const SAMPLE: &str = include_str!("sample.tex");
 
@@ -19,6 +19,7 @@ struct Demo {
     edit_count: usize,
     in_sync: bool,
     mode: ViewMode,
+    dark: bool,
     _edits: Subscription,
 }
 
@@ -55,6 +56,7 @@ impl Demo {
             edit_count: 0,
             in_sync: true,
             mode: ViewMode::Mixed,
+            dark: false,
             _edits: edits,
         }
     }
@@ -74,6 +76,19 @@ impl Render for Demo {
             });
             cx.notify();
         });
+        let toggle_theme = cx.listener(|demo, _, _, cx| {
+            demo.dark = !demo.dark;
+            let theme = if demo.dark { Theme::dark() } else { Theme::light() };
+            demo.editor.update(cx, |editor, cx| editor.set_theme(theme, cx));
+            cx.notify();
+        });
+        let theme = *self.editor.read(cx).theme();
+        let (chrome, chrome_border, button, button_border) = if self.dark {
+            (rgb(0x242d3a), rgb(0x445469), rgb(0x303e50), rgb(0x64748b))
+        } else {
+            (rgb(0xeaf0f5), rgb(0xd4dfe9), rgb(0xffffff), rgb(0xc9d9e7))
+        };
+        let theme_label = if self.dark { "Light theme" } else { "Dark theme" };
         let mode_label = match self.mode {
             ViewMode::Mixed => "Show full source",
             ViewMode::Source => "Show mixed view",
@@ -83,8 +98,8 @@ impl Render for Demo {
             .flex()
             .flex_col()
             .size_full()
-            .bg(rgb(0xfffcf6))
-            .text_color(rgb(0x222d3a))
+            .bg(theme.background)
+            .text_color(theme.text)
             .child(
                 div()
                     .flex()
@@ -93,22 +108,40 @@ impl Render for Demo {
                     .px_6()
                     .items_center()
                     .justify_between()
-                    .bg(rgb(0xeaf0f5))
+                    .bg(chrome)
                     .border_b_1()
-                    .border_color(rgb(0xd4dfe9))
+                    .border_color(chrome_border)
                     .child(div().text_lg().child("SudaRe"))
                     .child(
                         div()
-                            .id("toggle-source")
-                            .px_3()
-                            .py_1()
-                            .rounded_md()
-                            .bg(rgb(0xffffff))
-                            .border_1()
-                            .border_color(rgb(0xc9d9e7))
-                            .cursor_pointer()
-                            .on_mouse_down(MouseButton::Left, toggle_mode)
-                            .child(mode_label),
+                            .flex()
+                            .gap_3()
+                            .child(
+                                div()
+                                    .id("toggle-theme")
+                                    .px_3()
+                                    .py_1()
+                                    .rounded_md()
+                                    .bg(button)
+                                    .border_1()
+                                    .border_color(button_border)
+                                    .cursor_pointer()
+                                    .on_mouse_down(MouseButton::Left, toggle_theme)
+                                    .child(theme_label),
+                            )
+                            .child(
+                                div()
+                                    .id("toggle-source")
+                                    .px_3()
+                                    .py_1()
+                                    .rounded_md()
+                                    .bg(button)
+                                    .border_1()
+                                    .border_color(button_border)
+                                    .cursor_pointer()
+                                    .on_mouse_down(MouseButton::Left, toggle_mode)
+                                    .child(mode_label),
+                            ),
                     ),
             )
             .child(div().flex_1().min_h_0().child(self.editor.clone()))
@@ -117,10 +150,11 @@ impl Render for Demo {
                     .flex_none()
                     .px_6()
                     .py_2()
-                    .bg(rgb(0xeaf0f5))
+                    .bg(chrome)
                     .border_t_1()
-                    .border_color(rgb(0xd4dfe9))
+                    .border_color(chrome_border)
                     .text_sm()
+                    .text_color(theme.muted_text)
                     .child(format!("{status}  |  {} edits", self.edit_count)),
             )
     }
