@@ -159,8 +159,13 @@ fn glyph(n: &Node, c: char, style: Style, forced: Option<FontId>) -> Result<BoxN
     if c == '\0' {
         return Ok(b);
     }
-    if c == '≠' {
-        let mut equal = glyph(n, '=', style, Some(FontId::MainRegular))?;
+    if matches!(c, '≠' | '∉') {
+        let mut equal = glyph(
+            n,
+            if c == '≠' { '=' } else { '∈' },
+            style,
+            Some(FontId::MainRegular),
+        )?;
         let mut slash = glyph(n, '/', style, Some(FontId::MainRegular))?;
         slash.translate((equal.width - slash.width) / 2., 0.);
         equal.include(&slash);
@@ -211,6 +216,7 @@ fn glyph(n: &Node, c: char, style: Style, forced: Option<FontId>) -> Result<BoxN
 fn class(n: &Node) -> Class {
     match n.kind {
         Kind::Symbol(_, c) => c,
+        Kind::Operator(..) => Class::Op,
         Kind::Fraction | Kind::Delimited => Class::Inner,
         Kind::Scripts { .. } | Kind::Style(_) => {
             n.semantic_children().next().map_or(Class::Ord, class)
@@ -221,6 +227,26 @@ fn class(n: &Node) -> Class {
 fn build(n: &Node, style: Style) -> Result<BoxNode, Error> {
     let s = style.scale();
     let m = get_global_metrics(style.level);
+    if let Kind::Space(mu) = n.kind {
+        let mut b = BoxNode::empty(n);
+        b.width = mu as f64 * s / 18.;
+        return Ok(b);
+    }
+    if let Kind::TextChar(c) = n.kind {
+        return glyph(n, c, style, Some(FontId::MainRegular));
+    }
+    if let Kind::Operator(name, _) = n.kind {
+        let mut b = BoxNode::empty(n);
+        for c in name.chars() {
+            let mut letter = glyph(n, c, style, Some(FontId::MainRegular))?;
+            letter.translate(b.width, 0.);
+            b.width += letter.width;
+            b.include(&letter);
+            b.primitives.extend(letter.primitives);
+        }
+        b.bounds();
+        return Ok(b);
+    }
     if let Kind::Symbol(c, _) = n.kind {
         let font = if matches!(c, '∑' | '∫') {
             Some(if style.display {
@@ -347,9 +373,13 @@ fn build(n: &Node, style: Style) -> Result<BoxNode, Error> {
                 .skip(1)
                 .find(|&i| matches!(b.children[i].kind, Kind::Scripts { sub: true, .. }));
             let bw = b.children[base].width;
-            if limits
-                .unwrap_or(style.display && matches!(n.children[base].kind, Kind::Symbol('∑', _)))
-            {
+            if limits.unwrap_or(
+                style.display
+                    && matches!(
+                        n.children[base].kind,
+                        Kind::Symbol('∑', _) | Kind::Operator(_, true)
+                    ),
+            ) {
                 b.width = semantic
                     .iter()
                     .map(|&i| b.children[i].width)
@@ -394,7 +424,11 @@ fn build(n: &Node, style: Style) -> Result<BoxNode, Error> {
             }
         }
         _ => {
-            let mut classes: Vec<_> = semantic.iter().map(|&i| class(&n.children[i])).collect();
+            let mut classes: Vec<_> = semantic
+                .iter()
+                .filter(|&&i| !matches!(n.children[i].kind, Kind::Space(_)))
+                .map(|&i| class(&n.children[i]))
+                .collect();
             // TeX reclassifies unary/trailing binary operators as ordinary atoms.
             for j in 0..classes.len() {
                 if classes[j] == Class::Bin
@@ -409,12 +443,19 @@ fn build(n: &Node, style: Style) -> Result<BoxNode, Error> {
                     classes[j] = Class::Ord;
                 }
             }
-            for (j, &i) in semantic.iter().enumerate() {
+            let mut j = 0;
+            for &i in &semantic {
+                if matches!(n.children[i].kind, Kind::Space(_)) {
+                    b.children[i].translate(b.width, 0.);
+                    b.width += b.children[i].width;
+                    continue;
+                }
                 if j > 0 && style.level == 0 {
                     b.width += spacing(classes[j - 1], classes[j]) * s / 18.;
                 }
                 b.children[i].translate(b.width, 0.);
                 b.width += b.children[i].width;
+                j += 1;
             }
             if let Some(&i) = semantic.last() {
                 b.italic = b.children[i].italic;

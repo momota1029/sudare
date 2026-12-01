@@ -36,6 +36,10 @@ pub enum Kind {
     Group,
     Syntax,
     Symbol(char, Class),
+    Operator(&'static str, bool),
+    Space(i16),
+    Text,
+    TextChar(char),
     Fraction,
     Root,
     Accent(Accent),
@@ -218,7 +222,7 @@ impl Parser<'_> {
     fn atom_with_scripts(&mut self) -> Result<Node, Error> {
         let base = self.atom()?;
         let start = base.span.start;
-        let operator = matches!(base.kind, Kind::Symbol('∑' | '∫', _));
+        let operator = matches!(base.kind, Kind::Symbol('∑' | '∫', _) | Kind::Operator(..));
         // None follows display/text style; explicit limits override it.
         let mut children = vec![base];
         let mut sup = false;
@@ -310,6 +314,36 @@ impl Parser<'_> {
                     )],
                 )
             }
+            "\\text" => return self.text_group(start),
+            "\\sin" | "\\cos" | "\\log" | "\\lim" => {
+                let name = match text.as_str() {
+                    "\\sin" => "sin",
+                    "\\cos" => "cos",
+                    "\\log" => "log",
+                    _ => "lim",
+                };
+                return Ok(Node::leaf(
+                    Kind::Operator(name, name == "lim"),
+                    SourceRange::new(start, self.consumed()),
+                ));
+            }
+            "\\," | "\\:" | "\\;" | "\\!" | "\\quad" | "\\qquad" | "\\enspace" | "\\ "
+            | "\\thinspace" => {
+                let mu = match text.as_str() {
+                    "\\!" => -3,
+                    "\\:" => 4,
+                    "\\;" => 5,
+                    "\\quad" => 18,
+                    "\\qquad" => 36,
+                    "\\enspace" => 9,
+                    "\\ " => 6,
+                    _ => 3,
+                };
+                return Ok(Node::leaf(
+                    Kind::Space(mu),
+                    SourceRange::new(start, self.consumed()),
+                ));
+            }
             "\\hat" | "\\bar" | "\\vec" | "\\dot" | "\\ddot" | "\\tilde" | "\\widehat"
             | "\\widetilde" | "\\overline" | "\\underline" => {
                 let accent = match text.as_str() {
@@ -375,6 +409,65 @@ impl Parser<'_> {
             children,
         ))
     }
+    fn text_group(&mut self, start: usize) -> Result<Node, Error> {
+        self.trivia();
+        if self.text() != "{" {
+            return Err(self.error("text requires braces"));
+        }
+        self.pos += 1;
+        let mut children = vec![];
+        while self.text() != "}" {
+            let span = self
+                .tokens
+                .get(self.pos)
+                .ok_or_else(|| self.error("unclosed text"))?
+                .0;
+            let value = self.text().to_owned();
+            if value == "{" {
+                if self.depth >= 64 {
+                    return Err(self.error("nesting limit"));
+                }
+                self.depth += 1;
+                let child = self.text_group(span.start);
+                self.depth -= 1;
+                children.push(child?);
+                continue;
+            }
+            self.pos += 1;
+            if value.starts_with('%') {
+                continue;
+            }
+            if value.starts_with('\\') {
+                let c = match value.as_str() {
+                    "\\{" => '{',
+                    "\\}" => '}',
+                    "\\%" => '%',
+                    "\\$" => '$',
+                    "\\#" => '#',
+                    "\\&" => '&',
+                    "\\_" => '_',
+                    "\\ " => ' ',
+                    _ => return Err(self.error("unsupported text command")),
+                };
+                children.push(Node::leaf(Kind::TextChar(c), span));
+            } else {
+                for (offset, c) in value.char_indices() {
+                    let ch = if c.is_whitespace() { ' ' } else { c };
+                    children.push(Node::leaf(
+                        Kind::TextChar(ch),
+                        SourceRange::new(span.start + offset, span.start + offset + c.len_utf8()),
+                    ));
+                }
+            }
+        }
+        self.pos += 1;
+        Ok(Node::branch(
+            Kind::Text,
+            SourceRange::new(start, self.consumed()),
+            children,
+        ))
+    }
+
     fn delimiter(&mut self) -> Result<Node, Error> {
         self.trivia();
         let span = self
@@ -441,6 +534,25 @@ fn symbol(text: &str) -> Option<(char, Class)> {
             "\\Omega" => 'Ω',
             "\\sum" => '∑',
             "\\int" => '∫',
+            "\\leftarrow" => '←',
+            "\\Rightarrow" => '⇒',
+            "\\Leftarrow" => '⇐',
+            "\\leftrightarrow" => '↔',
+            "\\Leftrightarrow" => '⇔',
+            "\\mapsto" => '↦',
+            "\\uparrow" => '↑',
+            "\\downarrow" => '↓',
+            "\\partial" => '∂',
+            "\\nabla" => '∇',
+            "\\forall" => '∀',
+            "\\exists" => '∃',
+            "\\notin" => '∉',
+            "\\subset" => '⊂',
+            "\\subseteq" => '⊆',
+            "\\cup" => '∪',
+            "\\cap" => '∩',
+            "\\ldots" => '…',
+            "\\cdots" => '⋯',
             "\\infty" => '∞',
             "\\times" => '×',
             "\\cdot" => '⋅',
@@ -467,8 +579,9 @@ fn symbol(text: &str) -> Option<(char, Class)> {
     };
     let class = match c {
         '∑' | '∫' => Op,
-        '+' | '-' | '−' | '×' | '⋅' | '±' | '∓' | '*' => Bin,
-        '=' | '<' | '>' | '≤' | '≥' | '≠' | '∈' | '→' | '≈' | '≡' => Rel,
+        '+' | '-' | '−' | '×' | '⋅' | '±' | '∓' | '*' | '∪' | '∩' => Bin,
+        '=' | '<' | '>' | '≤' | '≥' | '≠' | '∈' | '→' | '≈' | '≡' | '←' | '⇒' | '⇐' | '↔' | '⇔'
+        | '↦' | '↑' | '↓' | '∉' | '⊂' | '⊆' => Rel,
         '(' | '[' | '{' => Open,
         ')' | ']' | '}' => Close,
         ',' | ';' => Punct,
@@ -491,6 +604,12 @@ fn symbol(text: &str) -> Option<(char, Class)> {
         | 'ϕ'
         | 'ϑ'
         | '∞'
+        | '∂'
+        | '∇'
+        | '∀'
+        | '∃'
+        | '…'
+        | '⋯'
         | '/'
         | '|'
         | '.'

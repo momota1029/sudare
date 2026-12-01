@@ -128,7 +128,7 @@ fn unsupported_and_malformed_fall_back() {
         r"x^^2",
         r"x^1^2",
         r"a}",
-        r"\text{hi}",
+        r"\text{\unsupported}",
         r"\color{red}x",
         "日本",
         r"\newcommand{\a}{x}",
@@ -392,4 +392,55 @@ fn accent_uses_single_character_skew_and_rule_clearance() {
         };
         assert!(r.y + r.height < body.rect.y || r.y > body.rect.y + body.rect.height);
     }
+}
+
+#[test]
+fn symbols_operators_text_and_spacing() {
+    let symbols = r"\to\rightarrow\leftarrow\Rightarrow\Leftarrow\leftrightarrow\Leftrightarrow\mapsto\uparrow\downarrow\infty\partial\nabla\forall\exists\in\notin\subset\subseteq\cup\cap\times\cdot\pm\ldots\cdots";
+    for src in [
+        symbols,
+        r"\text{if }x\in A",
+        r"\sin x+\cos x+\log x",
+        r"\lim_{x\to0}x",
+        r"\sin\limits_{a}^{b}x",
+        r"\text{a {b} \% c}",
+        r"x\,y\:z\;w\!t\quad u\qquad v",
+    ] {
+        let n = parse(src).unwrap();
+        partition(&n, src);
+        let b = layout(&n, true).unwrap();
+        boxes(&n, &b);
+    }
+    let width = |src| layout(&parse(src).unwrap(), true).unwrap().width;
+    assert!((width(r"a\quad b") - width("ab") - 1.).abs() < 1e-8);
+    assert!((width(r"a\!b") - width("ab") + 1. / 6.).abs() < 1e-8);
+    assert!((width(r"a\,+b") - width("a+b") - 1. / 6.).abs() < 1e-8);
+    assert!(width(r"\text{a b}") > width(r"\text{ab}"));
+    assert!(parse(r"\text{\unsupported}").is_err());
+    let lim = layout(&parse(r"\lim_{x\to0}x").unwrap(), true).unwrap();
+    let inline = layout(&parse(r"\lim_{x\to0}x").unwrap(), false).unwrap();
+    assert!(lim.descent > inline.descent);
+}
+
+#[test]
+fn text_and_limit_nodes_have_selection_ranges() {
+    let src = r"\text{if }\lim_{x\to0}x";
+    let n = parse(src).unwrap();
+    let b = layout(&n, true).unwrap();
+    let target = SourceRange::new(6, 7);
+    let rect = b.at_path(&path_for(&b, target).unwrap()).unwrap().rect;
+    let mut selection =
+        Selection::hit(&b, rect.x + rect.width / 2., rect.y + rect.height / 2.).unwrap();
+    assert_eq!(selection.range(&b), Some(target));
+    assert!(selection.grow(&b));
+    assert_eq!(selection.range(&b).unwrap().slice(src), Some(r"\text{if }"));
+    let limit_start = src.find("x\\to").unwrap();
+    let range = SourceRange::new(limit_start, limit_start + 1);
+    let rect = b.at_path(&path_for(&b, range).unwrap()).unwrap().rect;
+    assert_eq!(
+        Selection::hit(&b, rect.x + rect.width / 2., rect.y + rect.height / 2.)
+            .unwrap()
+            .range(&b),
+        Some(range)
+    );
 }

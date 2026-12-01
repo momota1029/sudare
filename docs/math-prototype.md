@@ -65,3 +65,13 @@ Size1–4 の幅を順に選び、最大幅を越える場合だけ glyph outlin
 これは極端に長い wide accent に対する近似で、厳密な TeX のサイズ上限とは異なる。
 overline/underline は本文との間に rule thickness の3倍の空きを置く。
 選択は本文 → group → accent の元ソース範囲へ広がる。
+
+## 第2段階: 記号・operator・text・間隔
+
+矢印・集合・微分・量化記号・三点リーダーを追加した。notin は in と slash の合成。
+sin/cos/log/lim は立体 operator として Op の字間を持ち、lim は display で
+下限を中央に置く。limits/nolimits にも対応する。
+text は braces の中の文字と空白、入れ子 braces、基本的な escaped 記号に対応する。
+未対応 command や glyph は式全体を fallback へ戻す。
+thin/medium/thick/negative thin space、quad/qquad/enspace と escaped space を
+元の byte range を持つ非描画 box とする。明示 glue を挟んでも Bin の再分類は維持する。

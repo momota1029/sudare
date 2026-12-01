@@ -28,6 +28,14 @@ const SAMPLES: &[&str] = &[
     r"\widehat{abc}+\widetilde{abcdefgh}",
     r"\overline{\frac{a}{b}}+\underline{x_g}",
     r"\hat{α}+\widehat{x+y}",
+    r"a\to b\leftarrow c\Rightarrow d\Leftarrow e",
+    r"a\leftrightarrow b\Leftrightarrow c\mapsto d\uparrow e\downarrow f",
+    r"\forall x\in A\subseteq B,\exists y\notin C",
+    r"\partial f+\nabla g+\infty+\ldots+\cdots",
+    r"A\cup B\cap C\subset D\times E\cdot F\pm G",
+    r"\sin x+\cos x+\log x",
+    r"\lim_{x\to0}\frac{\sin x}{x}=1",
+    r"\text{if }x\in A\quad x\,y\!z",
 ];
 struct Compare {
     rows: Vec<(Entity<SelectableMath>, Entity<SelectableMath>)>,
