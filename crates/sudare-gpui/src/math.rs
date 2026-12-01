@@ -131,10 +131,8 @@ impl GlyphFont {
         color: Hsla,
         window: &Window,
     ) -> GlyphPaint {
-        if !self.primary_loaded {
-            if let Some(path) = self.outline(character, baseline, size) {
-                return GlyphPaint::Outline(path, color);
-            }
+        if let Some(path) = self.preferred_outline(character, baseline, size) {
+            return GlyphPaint::Outline(path, color);
         }
         let text = character.to_string();
         let line = window.text_system().shape_line(
@@ -163,6 +161,20 @@ impl GlyphFont {
         }
         let top = baseline - point(px(0.), line.ascent);
         GlyphPaint::Text { line, top }
+    }
+
+    fn preferred_outline(
+        &self,
+        character: char,
+        baseline: Point<Pixels>,
+        size: Pixels,
+    ) -> Option<Path<Pixels>> {
+        // Family matching can choose the italic face for an upright digit.
+        // Use RaTeX's exact bundled face, including when it requests italics.
+        if character.is_ascii_digit() || !self.primary_loaded {
+            return self.outline(character, baseline, size);
+        }
+        None
     }
 
     fn outline(
@@ -460,5 +472,47 @@ fn paint_dashes(bounds: Bounds<Pixels>, color: Hsla, window: &mut Window) {
             Bounds::new(point(x, y), size(dash.min(right - x), bounds.size.height)),
             color,
         ));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn formula_digits_use_the_exact_face_selected_by_ratex() {
+        let nodes = ratex_parser::parse(r"\frac{0123456789}{x^2}").unwrap();
+        let list = to_display_list(&layout(&nodes, &LayoutOptions::default()));
+        let digits: Vec<_> = list
+            .items
+            .iter()
+            .filter_map(|item| match item {
+                DisplayItem::GlyphPath { font, char_code, .. } => {
+                    let character = char::from_u32(*char_code)?;
+                    character.is_ascii_digit().then_some((character, font.as_str()))
+                }
+                _ => None,
+            })
+            .collect();
+
+        assert_eq!(
+            digits.iter().map(|(character, _)| *character).collect::<String>(),
+            "01234567892"
+        );
+        let baseline = point(px(0.), px(18.));
+        for (character, name) in digits {
+            assert_eq!(name, "Main-Regular");
+            let bytes = ratex_katex_fonts::ttf_bytes(&format!("KaTeX_{name}.ttf")).unwrap();
+            let Cow::Borrowed(bytes) = bytes else { panic!("expected embedded face"); };
+            let face = ttf_parser::Face::parse(bytes, 0).unwrap();
+            assert!(!face.is_italic());
+            let glyph = GlyphFont {
+                font: glyph_font(name),
+                id: gpui_kit::FontId(0),
+                primary_loaded: true,
+                outline_face: Some(face),
+            };
+            assert!(glyph.preferred_outline(character, baseline, px(18.)).is_some());
+        }
     }
 }
