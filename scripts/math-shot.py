@@ -29,8 +29,11 @@ env.update(RUST_FONTCONFIG_DLOPEN="1", LIBGL_ALWAYS_SOFTWARE="1",
            VK_DRIVER_FILES="/usr/share/vulkan/icd.d/lvp_icd.json")
 read_fd, write_fd = os.pipe()
 xlog = (out / "xvfb.log").open("w")
+# Linux abstract Unix sockets work even when /tmp/.X11-unix is read-only (WSL).
+# Disable only the pathname listener; TCP stays disabled as well.
 xvfb = subprocess.Popen(["Xvfb", "-displayfd", str(write_fd), "-screen", "0",
-                         "3840x2160x24", "-dpi", "96", "-nolisten", "tcp"],
+                         "3840x2160x24", "-dpi", "96", "-nolisten", "tcp",
+                         "-nolisten", "unix"],
                         pass_fds=(write_fd,), stdout=xlog, stderr=xlog)
 os.close(write_fd)
 app = None
@@ -45,7 +48,7 @@ try:
         app = subprocess.Popen([binary], env=env, stdout=log, stderr=log)
         window = None
         for _ in range(300):
-            result = subprocess.run(["xdotool", "search", "--name", "^SudaRe math comparison$"],
+            result = subprocess.run(["xdotool", "search", "--onlyvisible", "--name", "^SudaRe math comparison$"],
                                     env=env, text=True, capture_output=True)
             if result.returncode == 0:
                 window = result.stdout.splitlines()[0]
@@ -71,11 +74,14 @@ try:
         time.sleep(.4)
         shot("selection-numerator")
         run("xdotool", "key", "space")
-        time.sleep(.2)
+        time.sleep(.4)
+        shot("selection-numerator-group")
         run("xdotool", "key", "space")
         time.sleep(.4)
         shot("selection-fraction")
-        run("xdotool", "mousemove", "--window", window, "457", "215", "click", "1")
+        # Clear this independent widget before demonstrating the superscript.
+        run("xdotool", "mousemove", "--window", window, "800", "325", "click", "1")
+        run("xdotool", "mousemove", "--window", window, "454", "226", "click", "1")
         time.sleep(.4)
         shot("selection-superscript")
         print("Captured", window, "to", out)

@@ -33,6 +33,8 @@ CARGO_TARGET_DIR=/var/tmp/sudare-math-build/target TMPDIR=/var/tmp/sudare-math-b
   cargo test --locked --offline -j2 --workspace
 ```
 
+撮影には `Xvfb`、`xdotool`、ImageMagick の `import` が必要。`/tmp/.X11-unix` が書込み不可の Linux 環境でも動くように、pathname Unix listener と TCP を無効化し、abstract Unix socket を使う。ウィンドウが表示されてから focus と実際のクリック・Space 入力を送る。PNG は比較全体、atom、分子内容、波括弧込みの分子 group、分数全体、上付きだけの選択を記録する。
+
 Linux で linker 名が不足する場合は libxcb.so.1、libxkbcommon.so.0、libxkbcommon-x11.so.0 への .so alias を一時ディレクトリに作り、LIBRARY_PATH に渡す。撮影は Xvfb 3840×2160×24 / 96 DPI と Mesa lavapipe。ソケットが使えなければ exit 77。終了後は作成した private target/tmp/link ディレクトリを削除する。
 
 比較画面は固定幅・固定行高の実験用。15 の対応例と RaTeX/source fallback の各一例を並べる。通常エディタへの埋込み、IME、ドラッグ、アクセシビリティ、Windows 実機はこの試作の検証対象外。
