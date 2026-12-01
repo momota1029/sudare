@@ -1,0 +1,332 @@
+//! Opt-in formula component. The existing SudaRe document editor remains unchanged.
+use crate::math::{self, Formula, GlyphFonts};
+use gpui_kit::{
+    App, Bounds, ClipboardItem, Context, EventEmitter, FocusHandle, Focusable, MouseButton, Pixels,
+    Point, Render, Window, canvas, div, fill, point, prelude::*, px, rgb, size,
+};
+use std::{cell::RefCell, rc::Rc};
+use sudare_core::{Snapshot, SourceEdit, SourceRange};
+use sudare_math::{BoxNode, Selection};
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum MathBackend {
+    InHouse,
+    RaTeX,
+}
+
+/// Experimental typeset structural selection; click selects, Space grows, Ctrl-C copies.
+/// Unsupported input uses the unchanged RaTeX adapter, then literal source.
+/// The host may apply emitted SourceEdits; set_document invalidates all old paths.
+pub struct SelectableMath {
+    source: String,
+    range: SourceRange,
+    root: Option<Rc<BoxNode>>,
+    selection: Option<Selection>,
+    backend: MathBackend,
+    display: bool,
+    font_size: f32,
+    focus: FocusHandle,
+    geometry: Rc<RefCell<Option<Point<Pixels>>>>,
+}
+impl SelectableMath {
+    pub fn new(
+        source: String,
+        display: bool,
+        backend: MathBackend,
+        font_size: f32,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        let range = SourceRange::new(0, source.len());
+        math::register_fonts(cx);
+        let mut this = Self {
+            source: String::new(),
+            range,
+            root: None,
+            selection: None,
+            backend,
+            display,
+            font_size,
+            focus: cx.focus_handle(),
+            geometry: Rc::new(RefCell::new(None)),
+        };
+        this.set_document(source, range, cx);
+        this
+    }
+    /// range identifies the unexpanded math body inside source, with absolute UTF-8 offsets.
+    pub fn set_document(&mut self, source: String, range: SourceRange, cx: &mut Context<Self>) {
+        self.root = if self.backend == MathBackend::InHouse {
+            sudare_math::parse_range(&Snapshot::parse(source.clone()), range)
+                .and_then(|n| sudare_math::layout(&n, self.display))
+                .ok()
+                .map(Rc::new)
+        } else {
+            None
+        };
+        self.source = source;
+        self.range = range;
+        self.selection = None;
+        *self.geometry.borrow_mut() = None;
+        cx.notify();
+    }
+    pub fn selected_range(&self) -> Option<SourceRange> {
+        self.selection.as_ref()?.range(self.root.as_ref()?)
+    }
+    pub fn select_path(&mut self, path: Vec<usize>, cx: &mut Context<Self>) -> bool {
+        self.selection = self
+            .root
+            .as_ref()
+            .and_then(|r| Selection::from_path(r, path));
+        cx.notify();
+        self.selection.is_some()
+    }
+    pub fn grow_selection(&mut self, cx: &mut Context<Self>) -> bool {
+        let changed = match (&mut self.selection, &self.root) {
+            (Some(s), Some(r)) => s.grow(r),
+            _ => false,
+        };
+        cx.notify();
+        changed
+    }
+    /// Emit an edit in the current source's coordinates. The host owns applying it.
+    /// Clear the old selection immediately to prevent repeated stale edit events.
+    pub fn request_replacement(
+        &mut self,
+        text: String,
+        cx: &mut Context<Self>,
+    ) -> Option<SourceEdit> {
+        let edit = self
+            .selection
+            .as_ref()?
+            .replacement(self.root.as_ref()?, text)?;
+        self.selection = None;
+        cx.emit(edit.clone());
+        cx.notify();
+        Some(edit)
+    }
+}
+impl EventEmitter<SourceEdit> for SelectableMath {}
+impl Focusable for SelectableMath {
+    fn focus_handle(&self, _: &App) -> FocusHandle {
+        self.focus.clone()
+    }
+}
+impl Render for SelectableMath {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let mut fonts = GlyphFonts::default();
+        let body = self.range.slice(&self.source).unwrap_or("");
+        let formula = if let Some(root) = &self.root {
+            Some(Formula::from_boxes(
+                root,
+                self.font_size,
+                rgb(0x20252b).into(),
+                window,
+                &mut fonts,
+            ))
+        } else {
+            Formula::new(
+                body,
+                self.font_size,
+                rgb(0x20252b).into(),
+                self.display,
+                window,
+                &mut fonts,
+            )
+        };
+        let fallback = self.backend == MathBackend::InHouse && self.root.is_none();
+        let label = if let Some(range) = self.selected_range() {
+            format!(
+                "bytes {}..{}  {}",
+                range.start,
+                range.end,
+                range.slice(&self.source).unwrap_or("")
+            )
+        } else if fallback {
+            if formula.is_some() {
+                "fallback: RaTeX".into()
+            } else {
+                "fallback: source".into()
+            }
+        } else {
+            String::new()
+        };
+        let selection = self
+            .root
+            .as_ref()
+            .zip(self.selection.as_ref())
+            .map(|(r, s)| s.rectangles(r))
+            .unwrap_or_default();
+        let font_size = self.font_size;
+        let geometry = self.geometry.clone();
+        let content = if let Some(formula) = formula {
+            canvas(
+                move |bounds, _, _| {
+                    let origin = point(
+                        bounds.origin.x + px(12.),
+                        bounds.origin.y + (bounds.size.height - formula.size.height) / 2.,
+                    );
+                    *geometry.borrow_mut() = Some(origin + point(px(2.), formula.baseline));
+                    (formula, origin)
+                },
+                move |_, (formula, origin), window, cx| {
+                    for r in selection {
+                        window.paint_quad(fill(
+                            Bounds::new(
+                                origin
+                                    + point(
+                                        px(2. + (r.x * font_size as f64) as f32),
+                                        formula.baseline + px((r.y * font_size as f64) as f32),
+                                    ),
+                                size(
+                                    px((r.width * font_size as f64) as f32),
+                                    px((r.height * font_size as f64) as f32),
+                                ),
+                            ),
+                            rgb(0xb9dff5),
+                        ));
+                    }
+                    formula.paint(origin, window, cx);
+                },
+            )
+            .w_full()
+            .h(px(84.))
+            .into_any_element()
+        } else {
+            *self.geometry.borrow_mut() = None;
+            div()
+                .h(px(84.))
+                .p_3()
+                .text_sm()
+                .child(body.to_owned())
+                .into_any_element()
+        };
+        div()
+            .w_full()
+            .h(px(108.))
+            .track_focus(&self.focus)
+            .cursor_pointer()
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|this, event: &gpui_kit::MouseDownEvent, window, cx| {
+                    window.focus(&this.focus, cx);
+                    if let (Some(root), Some(origin)) = (&this.root, *this.geometry.borrow()) {
+                        let p = event.position - origin;
+                        this.selection = Selection::hit(
+                            root,
+                            f32::from(p.x) as f64 / this.font_size as f64,
+                            f32::from(p.y) as f64 / this.font_size as f64,
+                        );
+                    }
+                    cx.notify();
+                }),
+            )
+            .on_key_down(cx.listener(|this, event: &gpui_kit::KeyDownEvent, _, cx| {
+                if event.keystroke.key == "space" {
+                    this.grow_selection(cx);
+                }
+                if event.keystroke.key == "c"
+                    && (event.keystroke.modifiers.control || event.keystroke.modifiers.platform)
+                {
+                    if let Some(s) = this.selected_range().and_then(|r| r.slice(&this.source)) {
+                        cx.write_to_clipboard(ClipboardItem::new_string(s.into()));
+                    }
+                }
+            }))
+            .child(content)
+            .child(
+                div()
+                    .h(px(24.))
+                    .px_3()
+                    .text_size(px(12.))
+                    .text_color(rgb(0x276386))
+                    .child(label),
+            )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use gpui_kit::TestAppContext;
+
+    #[gpui::test]
+    fn structural_edit_uses_document_bytes_and_invalidates_selection(cx: &mut TestAppContext) {
+        let view =
+            cx.new(|cx| SelectableMath::new("x".into(), true, MathBackend::InHouse, 24., cx));
+        let events = Rc::new(RefCell::new(Vec::new()));
+        let received = events.clone();
+        let _subscription = cx.update(|cx| {
+            cx.subscribe(&view, move |_, edit: &SourceEdit, _| {
+                received.borrow_mut().push(edit.clone())
+            })
+        });
+        let source = "日本 $α^{β+1}$";
+        let start = source.find('α').unwrap();
+        let end = source.rfind('$').unwrap();
+        view.update(cx, |view, cx| {
+            view.set_document(source.into(), SourceRange::new(start, end), cx);
+            let root = view.root.as_ref().unwrap();
+            let target = source.find('β').unwrap();
+            fn locate(b: &BoxNode, target: usize) -> Option<Vec<usize>> {
+                for (i, c) in b.children.iter().enumerate() {
+                    if let Some(mut p) = locate(c, target) {
+                        p.insert(0, i);
+                        return Some(p);
+                    }
+                }
+                (b.span == SourceRange::new(target, target + "β".len())
+                    && b.kind != sudare_math::Kind::Syntax)
+                    .then(Vec::new)
+            }
+            let path = locate(root, target).unwrap();
+            assert!(view.select_path(path, cx));
+            assert!(view.grow_selection(cx));
+            let edit = view.request_replacement("γ".into(), cx).unwrap();
+            assert_eq!(edit.range.slice(source), Some("β+1"));
+            assert!(view.selected_range().is_none());
+            assert!(view.request_replacement("z".into(), cx).is_none());
+            let mut mirror = source.to_owned();
+            edit.apply_to(&mut mirror).unwrap();
+            assert_eq!(mirror, "日本 $α^{γ}$");
+            view.set_document(
+                mirror.clone(),
+                SourceRange::new(start, mirror.rfind('$').unwrap()),
+                cx,
+            );
+            assert!(view.selected_range().is_none());
+        });
+        assert_eq!(events.borrow().len(), 1);
+    }
+    #[gpui::test]
+    fn unsupported_formula_retains_ratex_then_source(cx: &mut TestAppContext) {
+        let window = cx.open_window(size(px(480.), px(280.)), |_, cx| {
+            SelectableMath::new(r"\hat{x}".into(), true, MathBackend::InHouse, 24., cx)
+        });
+        window
+            .update(cx, |view, window, _| {
+                assert!(view.root.is_none());
+                assert!(
+                    Formula::new(
+                        r"\hat{x}",
+                        24.,
+                        rgb(0).into(),
+                        true,
+                        window,
+                        &mut GlyphFonts::default()
+                    )
+                    .is_some()
+                );
+                assert!(
+                    Formula::new(
+                        r"\unknown{x}",
+                        24.,
+                        rgb(0).into(),
+                        true,
+                        window,
+                        &mut GlyphFonts::default()
+                    )
+                    .is_none()
+                );
+            })
+            .unwrap();
+    }
+}

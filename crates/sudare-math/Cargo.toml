@@ -1,0 +1,10 @@
+[package]
+name = "sudare-math"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Experimental source-ranged math layout and structural selection"
+
+[dependencies]
+sudare-core = { path = "../sudare-core" }
+ratex-font = "=0.1.16"

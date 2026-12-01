@@ -1,0 +1,252 @@
+use sudare_core::{Snapshot, SourceEdit};
+use sudare_math::*;
+
+const SAMPLES: &[&str] = &[
+    "a+b=c",
+    "x^2+y_1",
+    r"\frac{a+b}{c-d}",
+    r"\frac{1}{1+\frac{1}{x}}",
+    r"\sqrt{x^2+y^2}",
+    r"\left(\frac{a}{b}\right)",
+    r"\alpha+\beta=\gamma",
+    r"\mathrm{sin}x+\mathbf{v}",
+    r"\sum_{i=1}^{n}i^2",
+    r"\int_0^1 x^2",
+    r"\int\limits_{a}^{b}f(x)",
+    r"a\leq b\neq c",
+    "α_{β}^{γ}+1",
+    r"x^{y_2}+z",
+    r"\left[\sqrt{\frac{a}{b}}\right]",
+];
+fn partition(n: &Node, source: &str) {
+    assert!(n.span.slice(source).is_some(), "{n:?}");
+    if !n.children.is_empty() {
+        let mut at = n.span.start;
+        for c in &n.children {
+            assert_eq!(c.span.start, at);
+            partition(c, source);
+            at = c.span.end;
+        }
+        assert_eq!(at, n.span.end);
+    }
+}
+fn boxes(n: &Node, b: &BoxNode) {
+    assert_eq!(n.span, b.span);
+    assert_eq!(n.children.len(), b.children.len());
+    for (n, b) in n.children.iter().zip(&b.children) {
+        boxes(n, b);
+    }
+    for x in [b.rect.x, b.rect.y, b.rect.width, b.rect.height, b.width] {
+        assert!(x.is_finite());
+    }
+}
+#[test]
+fn deterministic_layout_and_all_construct_ranges() {
+    for s in SAMPLES {
+        let n = parse(s).unwrap();
+        partition(&n, s);
+        assert_eq!(
+            n.leaves()
+                .iter()
+                .map(|r| r.slice(s).unwrap())
+                .collect::<String>(),
+            *s
+        );
+        let b = layout(&n, true).unwrap();
+        boxes(&n, &b);
+        assert_eq!(b, layout(&parse(s).unwrap(), true).unwrap());
+        assert!(b.width > 0.);
+        boxes(&n, &layout(&n, false).unwrap());
+    }
+}
+fn path_for(b: &BoxNode, s: SourceRange) -> Option<Vec<usize>> {
+    for (i, c) in b.children.iter().enumerate() {
+        if let Some(mut path) = path_for(c, s) {
+            path.insert(0, i);
+            return Some(path);
+        }
+    }
+    (b.span == s && b.kind != Kind::Syntax).then(Vec::new)
+}
+#[test]
+fn numerator_hit_and_growth_order() {
+    let src = r"\frac{a+b}{c}";
+    let b = layout(&parse(src).unwrap(), true).unwrap();
+    let path = path_for(&b, SourceRange::new(6, 7)).unwrap();
+    let target = b.at_path(&path).unwrap().rect;
+    let mut selection = Selection::hit(
+        &b,
+        target.x + target.width / 2.,
+        target.y + target.height / 2.,
+    )
+    .unwrap();
+    let mut slices = vec![selection.range(&b).unwrap().slice(src).unwrap()];
+    while selection.grow(&b) {
+        slices.push(selection.range(&b).unwrap().slice(src).unwrap());
+    }
+    assert_eq!(slices, ["a", "a+b", "{a+b}", src]);
+    assert!(!selection.grow(&b));
+    assert!(Selection::hit(&b, -100., -100.).is_none());
+}
+#[test]
+fn superscript_only_and_pre_edit_document_byte_range() {
+    let src = "日本 $α^{β+1}$ end";
+    let start = src.find('α').unwrap();
+    let end = src.rfind('$').unwrap();
+    let snapshot = Snapshot::parse(src.into());
+    let n = parse_range(&snapshot, SourceRange::new(start, end)).unwrap();
+    partition(&n, src);
+    let b = layout(&n, true).unwrap();
+    let start = src.find('β').unwrap();
+    let selection = Selection::from_path(
+        &b,
+        path_for(&b, SourceRange::new(start, start + "β+1".len())).unwrap(),
+    )
+    .unwrap();
+    assert_eq!(selection.rectangles(&b).len(), 1);
+    let edit = selection.replacement(&b, "γ".into()).unwrap();
+    let mut mirror = src.to_owned();
+    edit.apply_to(&mut mirror).unwrap();
+    assert_eq!(mirror, "日本 $α^{γ}$ end");
+    assert_eq!(
+        edit,
+        SourceEdit {
+            range: SourceRange::new(start, start + 4),
+            replacement: "γ".into()
+        }
+    );
+}
+#[test]
+fn unsupported_and_malformed_fall_back() {
+    for s in [
+        r"\unknown{x}",
+        r"\begin{matrix}a&b\end{matrix}",
+        r"\sqrt[3]{x}",
+        r"\hat x",
+        r"\frac{a}",
+        r"\left(x",
+        r"x^^2",
+        r"x^1^2",
+        r"a}",
+        r"\text{hi}",
+        r"\color{red}x",
+        "日本",
+        r"\newcommand{\a}{x}",
+    ] {
+        assert!(
+            parse(s).and_then(|n| layout(&n, true)).is_err(),
+            "accepted {s}"
+        );
+    }
+    assert!(parse(&"{".repeat(100)).is_err());
+}
+#[test]
+fn comments_spaces_and_empty_groups_are_lossless() {
+    for s in [
+        "",
+        "  ",
+        "a % ignored\n + b",
+        r"\frac {}{ α }",
+        "a_ {β} ^ 2",
+    ] {
+        let n = parse(s).unwrap();
+        partition(&n, s);
+        boxes(&n, &layout(&n, true).unwrap());
+    }
+}
+fn random(seed: &mut u64) -> u64 {
+    *seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1);
+    *seed
+}
+fn formula(seed: &mut u64, depth: usize) -> String {
+    if depth == 0 {
+        return ["x", "α", "2", r"\beta"][(random(seed) % 4) as usize].into();
+    }
+    let op = random(seed) % 9;
+    let a = formula(seed, depth - 1);
+    let b = formula(seed, depth - 1);
+    match op {
+        0 => format!(r"\frac{{{a}}}{{{b}}}"),
+        1 => format!(r"\sqrt{{{a}}}"),
+        2 => format!("{{{a}}}^{{{b}}}"),
+        3 => format!("{{{a}}}_{{{b}}}"),
+        4 => format!(r"\left({a}+{b}\right)"),
+        5 => format!(r"\mathbf{{{a}}}"),
+        6 => format!(r"\sum_{{{a}}}^{{{b}}} x"),
+        7 => format!("{a} % comment\n + {b}"),
+        _ => format!("{{{a}}}={{{b}}}"),
+    }
+}
+#[test]
+fn randomized_lossless_round_trip() {
+    let mut seed = 0x5eda_2026;
+    for _ in 0..512 {
+        let s = formula(&mut seed, 3);
+        let n = parse(&s).unwrap();
+        partition(&n, &s);
+        let round = n
+            .leaves()
+            .iter()
+            .map(|r| r.slice(&s).unwrap())
+            .collect::<String>();
+        assert_eq!(round, s);
+        assert_eq!(parse(&round).unwrap(), n);
+        boxes(&n, &layout(&n, true).unwrap());
+    }
+}
+#[test]
+fn binary_spacing_and_script_separation() {
+    let width = |s| layout(&parse(s).unwrap(), false).unwrap().width;
+    assert!(width("a+b") > width("a{+}b"));
+    assert!(width("a=b") > width("a{=}b"));
+    let b = layout(&parse("x^{a}_{b}").unwrap(), true).unwrap();
+    let scripts = &b.children[0];
+    let c: Vec<_> = scripts
+        .children
+        .iter()
+        .filter(|b| matches!(b.kind, Kind::Scripts { .. }))
+        .collect();
+    assert!(c[0].rect.y + c[0].rect.height < c[1].rect.y);
+}
+
+#[test]
+fn exact_semantic_ranges_for_each_construct() {
+    for (src, needle, expected) in [
+        (r"\frac{a+b}{c}", "a+b", Kind::Row),
+        (r"\frac{a+b}{c}", r"\frac{a+b}{c}", Kind::Fraction),
+        (r"x^{y+1}", "y+1", Kind::Row),
+        (r"x_{i+1}", "i+1", Kind::Row),
+        (r"\sqrt{α}", r"\sqrt{α}", Kind::Root),
+        (r"\left(x+1\right)", r"\left(x+1\right)", Kind::Delimited),
+        (r"\mathrm{ab}", r"\mathrm{ab}", Kind::Style(Variant::Roman)),
+        (r"\mathbf{v}", r"\mathbf{v}", Kind::Style(Variant::Bold)),
+        (r"\sum_{i=1}^{n}", r"\sum", Kind::Symbol('∑', Class::Op)),
+        (r"\int\limits_a^b", "a", Kind::Symbol('a', Class::Ord)),
+        (r"\alpha+\beta", r"\beta", Kind::Symbol('β', Class::Ord)),
+        ("α+β", "β", Kind::Symbol('β', Class::Ord)),
+        (r"a\leq b", r"\leq", Kind::Symbol('≤', Class::Rel)),
+    ] {
+        fn has(n: &Node, kind: &Kind, span: SourceRange) -> bool {
+            (&n.kind == kind && n.span == span) || n.children.iter().any(|n| has(n, kind, span))
+        }
+        let start = src.find(needle).unwrap();
+        assert!(
+            has(
+                &parse(src).unwrap(),
+                &expected,
+                SourceRange::new(start, start + needle.len())
+            ),
+            "{src}"
+        );
+    }
+}
+#[test]
+fn limits_obey_display_style_and_explicit_override() {
+    let height = |s, d| {
+        let b = layout(&parse(s).unwrap(), d).unwrap();
+        b.ascent + b.descent
+    };
+    assert!(height(r"\sum_a^b", true) > height(r"\sum_a^b", false));
+    assert!(height(r"\sum\limits_a^b", false) > height(r"\sum\nolimits_a^b", false));
+    assert!(height(r"\int\limits_a^b", true) > height(r"\int_a^b", true));
+}

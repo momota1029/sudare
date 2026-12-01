@@ -1,0 +1,92 @@
+#!/usr/bin/env python3
+"""Capture the actual GPUI comparison with Xvfb + Mesa lavapipe.
+Usage: python3 scripts/math-shot.py /var/tmp/.../debug/math_compare OUTPUT_DIR
+Requires Xvfb, xdotool, ImageMagick import. Exit 77 means unavailable sockets.
+"""
+import os
+from pathlib import Path
+import socket
+import subprocess
+import sys
+import time
+
+binary = str(Path(sys.argv[1]).resolve())
+out = Path(sys.argv[2]).resolve()
+out.mkdir(parents=True, exist_ok=True)
+try:
+    with socket.socket() as probe:
+        probe.bind(("127.0.0.1", 0))
+    with socket.socket(socket.AF_UNIX) as probe:
+        probe.bind("\0sudare-math-shot-" + str(os.getpid()))
+except OSError as error:
+    print("SKIP:", error)
+    sys.exit(77)
+
+env = os.environ.copy()
+env.pop("WAYLAND_DISPLAY", None)
+env.update(RUST_FONTCONFIG_DLOPEN="1", LIBGL_ALWAYS_SOFTWARE="1",
+           VK_ICD_FILENAMES="/usr/share/vulkan/icd.d/lvp_icd.json",
+           VK_DRIVER_FILES="/usr/share/vulkan/icd.d/lvp_icd.json")
+read_fd, write_fd = os.pipe()
+xlog = (out / "xvfb.log").open("w")
+xvfb = subprocess.Popen(["Xvfb", "-displayfd", str(write_fd), "-screen", "0",
+                         "3840x2160x24", "-dpi", "96", "-nolisten", "tcp"],
+                        pass_fds=(write_fd,), stdout=xlog, stderr=xlog)
+os.close(write_fd)
+app = None
+try:
+    with os.fdopen(read_fd) as display_pipe:
+        number = display_pipe.readline().strip()
+    if not number:
+        print("SKIP: Xvfb could not create a display")
+        sys.exit(77)
+    env["DISPLAY"] = ":" + number
+    with (out / "demo.log").open("w") as log:
+        app = subprocess.Popen([binary], env=env, stdout=log, stderr=log)
+        window = None
+        for _ in range(300):
+            result = subprocess.run(["xdotool", "search", "--name", "^SudaRe math comparison$"],
+                                    env=env, text=True, capture_output=True)
+            if result.returncode == 0:
+                window = result.stdout.splitlines()[0]
+                break
+            if app.poll() is not None:
+                raise RuntimeError("demo exited; inspect demo.log")
+            time.sleep(.1)
+        if window is None:
+            raise RuntimeError("window did not appear")
+        def run(*args):
+            return subprocess.run(args, env=env, check=True, text=True, capture_output=True).stdout
+        run("xdotool", "windowfocus", window)
+        run("xdotool", "windowmove", window, "0", "0")
+        time.sleep(2)
+        def shot(name):
+            run("import", "-window", window, str(out / (name + ".png")))
+        shot("comparison")
+        # Coordinates are relative to the client window; all captures use real input events.
+        run("xdotool", "mousemove", "--window", window, "445", "325", "click", "1")
+        time.sleep(.4)
+        shot("selection-atom")
+        run("xdotool", "key", "space")
+        time.sleep(.4)
+        shot("selection-numerator")
+        run("xdotool", "key", "space")
+        time.sleep(.2)
+        run("xdotool", "key", "space")
+        time.sleep(.4)
+        shot("selection-fraction")
+        run("xdotool", "mousemove", "--window", window, "457", "215", "click", "1")
+        time.sleep(.4)
+        shot("selection-superscript")
+        print("Captured", window, "to", out)
+finally:
+    if app is not None:
+        app.terminate()
+        try:
+            app.wait(timeout=10)
+        except subprocess.TimeoutExpired:
+            app.kill()
+            app.wait()
+    xvfb.terminate()
+    xvfb.wait(timeout=10)
+    xlog.close()

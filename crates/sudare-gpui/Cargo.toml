@@ -12,6 +12,7 @@ ratex-layout = "=0.1.16"
 ratex-parser.workspace = true
 ratex-types = "=0.1.16"
 sudare-core = { path = "../sudare-core" }
+sudare-math = { path = "../sudare-math" }
 ttf-parser = "0.25"
 unicode-segmentation = "1.12"
 

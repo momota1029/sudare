@@ -1,0 +1,118 @@
+use gpui_kit::{
+    Bounds, Context, Entity, Render, TitlebarOptions, Window, WindowBounds, WindowOptions,
+    application, div, prelude::*, px, rgb, size,
+};
+use sudare_gpui::{MathBackend, SelectableMath};
+const SAMPLES: &[&str] = &[
+    "a+b=c",
+    "x^2+y_1",
+    r"\frac{a+b}{c-d}",
+    r"\frac{1}{1+\frac{1}{x}}",
+    r"\sqrt{x^2+y^2}",
+    r"\left(\frac{a}{b}\right)",
+    r"\alpha+\beta=\gamma",
+    r"\mathrm{sin}x+\mathbf{v}",
+    r"\sum_{i=1}^{n}i^2",
+    r"\int_0^1 x^2",
+    r"\int\limits_{a}^{b}f(x)",
+    r"a\leq b\neq c",
+    "α_{β}^{γ}+1",
+    r"x^{y_2}+z",
+    r"\left[\sqrt{\frac{a}{b}}\right]",
+    r"\hat{x}+1",
+    r"\unknown{y}",
+];
+struct Compare {
+    rows: Vec<(Entity<SelectableMath>, Entity<SelectableMath>)>,
+}
+impl Compare {
+    fn new(cx: &mut Context<Self>) -> Self {
+        let rows = SAMPLES
+            .iter()
+            .map(|source| {
+                (
+                    cx.new(|cx| {
+                        SelectableMath::new((*source).into(), true, MathBackend::InHouse, 28., cx)
+                    }),
+                    cx.new(|cx| {
+                        SelectableMath::new((*source).into(), true, MathBackend::RaTeX, 28., cx)
+                    }),
+                )
+            })
+            .collect();
+        Self { rows }
+    }
+}
+impl Render for Compare {
+    fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+        let mut page = div()
+            .size_full()
+            .bg(rgb(0xf9fafb))
+            .text_color(rgb(0x20252b))
+            .flex()
+            .flex_col()
+            .child(div().h(px(50.)).p_3().text_size(px(22.)).child(
+                "SudaRe math prototype — click inside a formula; Space grows; Ctrl-C copies",
+            ))
+            .child(
+                div()
+                    .flex()
+                    .h(px(34.))
+                    .text_size(px(16.))
+                    .child(
+                        div()
+                            .w(px(420.))
+                            .pl_3()
+                            .child("Source (15 supported + fallback)"),
+                    )
+                    .child(
+                        div()
+                            .w(px(480.))
+                            .pl_3()
+                            .child("In-house / structural selection"),
+                    )
+                    .child(div().w(px(480.)).pl_3().child("RaTeX reference")),
+            );
+        for (i, (own, reference)) in self.rows.iter().enumerate() {
+            page = page.child(
+                div()
+                    .flex()
+                    .h(px(108.))
+                    .border_t_1()
+                    .border_color(rgb(0xdce2e7))
+                    .child(div().w(px(420.)).p_3().text_size(px(14.)).child(format!(
+                        "{:02}  {}",
+                        i + 1,
+                        SAMPLES[i]
+                    )))
+                    .child(div().w(px(480.)).child(own.clone()))
+                    .child(
+                        div()
+                            .w(px(480.))
+                            .border_l_1()
+                            .border_color(rgb(0xdce2e7))
+                            .child(reference.clone()),
+                    ),
+            );
+        }
+        page
+    }
+}
+fn main() {
+    application().run(|cx| {
+        let bounds = Bounds::centered(None, size(px(1380.), px(1920.)), cx);
+        cx.open_window(
+            WindowOptions {
+                window_bounds: Some(WindowBounds::Windowed(bounds)),
+                titlebar: Some(TitlebarOptions {
+                    title: Some("SudaRe math comparison".into()),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            },
+            |_, cx| cx.new(Compare::new),
+        )
+        .expect("open comparison");
+        cx.activate(true);
+    });
+}

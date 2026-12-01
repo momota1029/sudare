@@ -237,6 +237,40 @@ pub(super) struct Formula {
 }
 
 impl Formula {
+    pub(super) fn from_boxes(root: &sudare_math::BoxNode, font_size: f32, color: Hsla, window: &Window, fonts: &mut GlyphFonts) -> Self {
+        let padding = px(2.);
+        let baseline = padding + px((root.ascent * font_size as f64) as f32);
+        let mut formula = Self {
+            size: size(px((root.width * font_size as f64) as f32) + padding * 2.,
+                px(((root.ascent + root.descent) * font_size as f64) as f32) + padding * 2.),
+            baseline,
+            draw: Vec::new(),
+        };
+        fn visit(node: &sudare_math::BoxNode, formula: &mut Formula, font_size: f32, color: Hsla, window: &Window, fonts: &mut GlyphFonts) {
+            let em = |v: f64| px((v * font_size as f64) as f32);
+            for p in &node.primitives {
+                match p {
+                    sudare_math::Primitive::Glyph { character, font, size, x, baseline } => {
+                        let face = fonts.0.entry((*font).to_string()).or_insert_with(|| GlyphFont::new(font, window));
+                        // Use exact bundled outlines for a reproducible comparison.
+                        let at = point(px(2.) + em(*x), formula.baseline + em(*baseline));
+                        let paint = face.outline(*character, at, em(*size))
+                            .map(|path| GlyphPaint::Outline(path, color))
+                            .unwrap_or_else(|| face.paint_at(*character, at, em(*size), color, window));
+                        formula.draw.push(Draw::Glyph(paint));
+                    }
+                    sudare_math::Primitive::Rule(r) => formula.draw.push(Draw::Rule {
+                        bounds: Bounds::new(point(px(2.) + em(r.x), formula.baseline + em(r.y)), size(em(r.width), em(r.height))),
+                        color, dashed: false,
+                    }),
+                }
+            }
+            for child in &node.children { visit(child, formula, font_size, color, window, fonts); }
+        }
+        visit(root, &mut formula, font_size, color, window, fonts);
+        formula
+    }
+
     pub fn new(
         body: &str,
         font_size: f32,

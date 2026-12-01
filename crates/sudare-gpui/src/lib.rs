@@ -5,6 +5,9 @@ use std::rc::Rc;
 mod input;
 mod layout;
 mod math;
+mod selectable_math;
+pub use selectable_math::{MathBackend, SelectableMath};
+pub use sudare_math;
 mod projection;
 mod theme;
 

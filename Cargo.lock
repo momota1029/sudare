@@ -5599,8 +5599,17 @@ dependencies = [
  "ratex-parser",
  "ratex-types",
  "sudare-core",
+ "sudare-math",
  "ttf-parser",
  "unicode-segmentation",
+]
+
+[[package]]
+name = "sudare-math"
+version = "0.1.0"
+dependencies = [
+ "ratex-font",
+ "sudare-core",
 ]
 
 [[package]]

@@ -1,5 +1,5 @@
 [workspace]
-members = ["crates/sudare-core", "crates/sudare-gpui", "crates/sudare-demo"]
+members = ["crates/sudare-core", "crates/sudare-gpui", "crates/sudare-demo", "crates/sudare-math"]
 resolver = "3"
 
 [workspace.package]

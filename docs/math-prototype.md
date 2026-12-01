@@ -1,0 +1,38 @@
+# 数式の構造選択を保つ組版試作
+
+`sudare-math` は GPUI に依存しない実験用クレート。`sudare-gpui::SelectableMath` はその箱を描画する独立したコンポーネントで、通常の `SudaRe` 文書エディタは従来のまま。`math_compare` で両者を比較できる。
+
+## ソースと選択
+
+`parse_range(&Snapshot, SourceRange)` は文書の lexer token の範囲を再利用する。Text token は UTF-8 境界で数式 atom に分割する。独自 parser が分数、根号、添字、書体、括弧を構造化し、命令名・波括弧・空白・コメントは非描画の Syntax leaf に残す。各親の children は親範囲を順序どおりに分割する。全 leaf の source slice を連結すると、元の数式本文に戻る。
+
+箱と描画 primitive の所有ノードは、編集前の元文書の半開 UTF-8 byte range を持つ。展開済み文字列のオフセットや UTF-16 オフセットへの変換はしない。マクロ展開に由来する多対一の位置対応は未実装で、未知命令は従来経路へ戻す。
+
+`BoxNode::hit_test` は最も深い描画ノードへの path を返す。`Selection::grow` は同一範囲の wrapper を飛ばし、直近の異なる範囲を持つ祖先へ広げる。例えば `a → a+b → {a+b} → \\frac{a+b}{c}`。分子・添字の内容だけを選んだ段階でも、式は組版されたままになる。矩形は選んだ箱を囲む一個の矩形。任意の文字列ドラッグ選択や複数の離れた箱の同時選択は範囲外。
+
+`SelectableMath::set_document(source, body_range, cx)` は文書内の絶対範囲を扱う。クリックで選択、Space で親へ拡大、Ctrl-C / Cmd-C で元ソースをコピーする。`request_replacement` は `sudare_core::SourceEdit` を emit し、host が適用する。適用後は host が新しい source と body range を `set_document` に渡す。古い path は毎回破棄する。低水準 `Selection` は作成元の不変な box tree にだけ使う契約。
+
+## 組版とフォールバック
+
+独自 layout は KaTeX の em 単位 metrics を `ratex-font 0.1.16` の `get_char_metrics` / `get_global_metrics` から読む。これは RaTeX と同じ生成済み metric table であり、RaTeX の parser/layout の呼出しではない。既存の `ratex-katex-fonts` から OFL フォントを読み、GPUI adapter が `ttf-parser` で outline を描く。既存のライセンス文書と通知を維持する。
+
+TeX Appendix G を参考にした近似: atom class 間の mu spacing、単項 binary の再分類、math axis、分数の上下 shift と rule clearance、script の 1/0.7/0.5 倍率と上下の最小隙間、italic correction、大演算子と limits。精密な cramped style、delimiter/radical の伸張組立、全数式用フォントコマンドは未実装。根号は Size1–3 の固定 glyph、left/right は固定サイズ。小文字 Greek の roman は通常 math italic、bold は Math-BoldItalic を使用する。
+
+対応: ASCII 文字・数字、Greek、一般的な binary/relation、frac、上下添字、sqrt、left/right、mathrm/mathbf、sum/int と limits/nolimits。添字・引数は group または一個の atom。matrix、accent、text、color、root index、任意のマクロは未対応。入力は数式本文 64 KiB、構文の深さ 64 まで。
+
+未対応・不正構文・glyph metric 不足では式全体を従来の `Formula::new`（RaTeX）へ渡す。RaTeX も失敗したら原文を表示する。その場合は構造選択を付けない。既存の RaTeX 描画を除去・変更しない。
+
+## 再現
+
+```sh
+mkdir -p /var/tmp/sudare-math-build/tmp
+CARGO_TARGET_DIR=/var/tmp/sudare-math-build/target TMPDIR=/var/tmp/sudare-math-build/tmp \
+  RUST_FONTCONFIG_DLOPEN=1 cargo build --locked --offline -j2 -p sudare-demo --bin math_compare
+python3 scripts/math-shot.py /var/tmp/sudare-math-build/target/debug/math_compare ../screenshots
+CARGO_TARGET_DIR=/var/tmp/sudare-math-build/target TMPDIR=/var/tmp/sudare-math-build/tmp \
+  cargo test --locked --offline -j2 --workspace
+```
+
+Linux で linker 名が不足する場合は libxcb.so.1、libxkbcommon.so.0、libxkbcommon-x11.so.0 への .so alias を一時ディレクトリに作り、LIBRARY_PATH に渡す。撮影は Xvfb 3840×2160×24 / 96 DPI と Mesa lavapipe。ソケットが使えなければ exit 77。終了後は作成した private target/tmp/link ディレクトリを削除する。
+
+比較画面は固定幅・固定行高の実験用。15 の対応例と RaTeX/source fallback の各一例を並べる。通常エディタへの埋込み、IME、ドラッグ、アクセシビリティ、Windows 実機はこの試作の検証対象外。
