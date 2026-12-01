@@ -2,14 +2,14 @@ use std::{cell::RefCell, rc::Rc};
 
 use gpui_kit::{
     App, AvailableSpace, Bounds, Element, ElementId, ElementInputHandler, Entity, GlobalElementId,
-    InspectorElementId, IntoElement, LayoutId, Pixels, Point, ShapedLine, Size, Style, TextAlign,
-    TextRun, Window, canvas, div, fill, font, point, prelude::*, px, relative, rgb, size,
+    InspectorElementId, IntoElement, LayoutId, Pixels, Point, Rgba, ShapedLine, Size, Style, TextAlign,
+    TextRun, Window, canvas, div, fill, font, point, prelude::*, px, relative, size,
 };
 use sudare_core::{Affinity, HeadingLevel, MathSpans, Selection, Side, SourcePoint, SourceRange};
 use unicode_segmentation::UnicodeSegmentation;
 
 use crate::{
-    SudaRe,
+    SudaRe, Theme,
     math::{Formula, GlyphFonts},
     projection::{Part, PartKind, TextStyle},
 };
@@ -17,7 +17,7 @@ use crate::{
 const BODY_SIZE: f32 = 18.;
 const ROW_GAP: f32 = 5.;
 
-pub(crate) fn formula_preview(body: String) -> impl IntoElement {
+pub(crate) fn formula_preview(body: String, theme: Theme) -> impl IntoElement {
     div()
         .flex()
         .flex_none()
@@ -25,14 +25,14 @@ pub(crate) fn formula_preview(body: String) -> impl IntoElement {
         .px_6()
         .gap_4()
         .items_center()
-        .bg(rgb(0xf5f0e8))
+        .bg(theme.preview_background)
         .border_t_1()
-        .border_color(rgb(0xe4dbd0))
-        .child(div().flex_none().text_sm().text_color(rgb(0x79401b)).child("Formula preview"))
+        .border_color(theme.border)
+        .child(div().flex_none().text_sm().text_color(theme.preview_text).child("Formula preview"))
         .child(div().flex_1().size_full().overflow_hidden().child(
             canvas(
                 move |_, window, _| {
-                    Formula::new(&body, 17., rgb(0x243952), false, window, &mut GlyphFonts::default())
+                    Formula::new(&body, 17., theme.formula_ink, false, window, &mut GlyphFonts::default())
                 },
                 |bounds, formula, window, cx| {
                     if let Some(formula) = formula {
@@ -48,6 +48,7 @@ pub(crate) struct DocumentElement {
     pub view: Entity<SudaRe>,
     pub parts: Rc<[Part]>,
     pub wrap: bool,
+    pub theme: Theme,
 }
 
 type Measured = Rc<RefCell<Option<(Pixels, Rc<DocumentLayout>)>>>;
@@ -84,6 +85,7 @@ impl Element for DocumentElement {
         style.flex_shrink = 0.;
         let parts = self.parts.clone();
         let wrap = self.wrap;
+        let theme = self.theme;
         let measured: Measured = Rc::new(RefCell::new(None));
 
         let id = window.request_measured_layout(style, {
@@ -97,7 +99,7 @@ impl Element for DocumentElement {
                 let layout = match measured.as_ref() {
                     Some((previous, layout)) if *previous == width => layout.clone(),
                     _ => {
-                        let layout = Rc::new(DocumentLayout::new(&parts, width, wrap, window));
+                        let layout = Rc::new(DocumentLayout::new(&parts, width, wrap, theme, window));
                         *measured = Some((width, layout.clone()));
                         layout
                     }
@@ -123,7 +125,7 @@ impl Element for DocumentElement {
             .filter(|(width, _)| *width == bounds.size.width)
             .map(|(_, layout)| layout.clone())
             .unwrap_or_else(|| {
-                Rc::new(DocumentLayout::new(&self.parts, bounds.size.width, self.wrap, window))
+                Rc::new(DocumentLayout::new(&self.parts, bounds.size.width, self.wrap, self.theme, window))
             })
     }
 
@@ -138,14 +140,14 @@ impl Element for DocumentElement {
         cx: &mut App,
     ) {
         let view = self.view.read(cx);
-        let focused = view.focus.is_focused(window);
+        let cursor = view.focus.is_focused(window).then(|| view.cursor_color());
         let selection = view.input_selection();
         let marked = view.composition.as_ref().map(|mark| mark.marked);
         let focus = view.focus.clone();
-        if focused {
+        if cursor.is_some() {
             window.handle_input(&focus, ElementInputHandler::new(bounds, self.view.clone()), cx);
         }
-        layout.paint(bounds.origin, selection, marked, focused, window, cx);
+        layout.paint(bounds.origin, selection, marked, cursor, window, cx);
         self.view.update(cx, |view, _| {
             view.geometry = Some(Geometry { bounds, layout: Some(layout.clone()) });
         });
@@ -160,6 +162,7 @@ pub(crate) struct Geometry {
 pub(crate) struct DocumentLayout {
     rows: Vec<Row>,
     size: Size<Pixels>,
+    theme: Theme,
 }
 
 struct Row {
@@ -271,8 +274,10 @@ impl Fragment {
 }
 
 impl DocumentLayout {
-    pub(crate) fn new(parts: &[Part], width: Pixels, wrap: bool, window: &Window) -> Self {
-        let mut flow = Flow { rows: vec![Row::new(0)], width, wrap, block_end: false };
+    pub(crate) fn new(
+        parts: &[Part], width: Pixels, wrap: bool, theme: Theme, window: &Window,
+    ) -> Self {
+        let mut flow = Flow { rows: vec![Row::new(0)], width, wrap, block_end: false, theme };
         let mut fonts = GlyphFonts::default();
         for part in parts {
             if part.block || flow.block_end && !part.text.starts_with(['\r', '\n']) {
@@ -282,7 +287,7 @@ impl DocumentLayout {
                 PartKind::Text(style) => flow.text(part.span.start, &part.text, *style, window),
                 PartKind::Math { spans, body } => {
                     if let Some(formula) =
-                        Formula::new(body, BODY_SIZE, rgb(0x243952), part.block, window, &mut fonts)
+                        Formula::new(body, BODY_SIZE, theme.formula_ink, part.block, window, &mut fonts)
                     {
                         flow.push(part.span, Content::Math { formula, spans: *spans });
                         if part.block {
@@ -304,7 +309,7 @@ impl DocumentLayout {
             height += row.height();
             content_width = content_width.max(row.x + row.width + px(2.));
         }
-        Self { rows: flow.rows, size: size(content_width, height) }
+        Self { rows: flow.rows, size: size(content_width, height), theme }
     }
 
     fn row_at_y(&self, y: Pixels) -> usize {
@@ -358,7 +363,7 @@ impl DocumentLayout {
         origin: Point<Pixels>,
         selection: Selection,
         marked: Option<SourceRange>,
-        focused: bool,
+        cursor: Option<Rgba>,
         window: &mut Window,
         cx: &mut App,
     ) {
@@ -377,7 +382,7 @@ impl DocumentLayout {
                 if matches!(fragment.content, Content::Text { source: true, .. }) {
                     window.paint_quad(fill(
                         Bounds::new(point(x, top - px(1.)), size(width, ascent + descent + px(2.))),
-                        rgb(0xf5f0e8),
+                        self.theme.source_background,
                     ));
                 }
                 let start = selected.start.max(fragment.span.start);
@@ -392,7 +397,7 @@ impl DocumentLayout {
                             point(x + left.min(right), y),
                             size((right - left).abs().max(px(1.)), row.height()),
                         ),
-                        rgb(0xd3e6fb),
+                        self.theme.selection,
                     ));
                 }
                 match &fragment.content {
@@ -414,17 +419,17 @@ impl DocumentLayout {
                                 point(x + from.min(to), baseline + px(2.)),
                                 size((to - from).abs().max(px(1.)), px(1.)),
                             ),
-                            rgb(0x1b548d),
+                            self.theme.ime_underline,
                         ));
                     }
                 }
             }
         }
 
-        if focused && (selected.start == selected.end || marked.is_some()) {
-            let mut cursor = self.bounds(selection.head, selection.head.byte);
-            cursor.origin += origin;
-            window.paint_quad(fill(cursor, rgb(0x1b548d)));
+        if let Some(color) = cursor.filter(|_| selected.start == selected.end || marked.is_some()) {
+            let mut caret = self.bounds(selection.head, selection.head.byte);
+            caret.origin += origin;
+            window.paint_quad(fill(caret, color));
         }
     }
 }
@@ -434,6 +439,7 @@ struct Flow {
     width: Pixels,
     wrap: bool,
     block_end: bool,
+    theme: Theme,
 }
 
 impl Flow {
@@ -478,7 +484,7 @@ impl Flow {
             }
         }
         if text.is_empty() && matches!(style, TextStyle::Heading(_)) {
-            self.push(SourceRange::new(at, at), shape(text, style, window));
+            self.push(SourceRange::new(at, at), shape(text, style, self.theme, window));
         }
     }
 
@@ -487,18 +493,18 @@ impl Flow {
             return;
         }
         if !self.wrap {
-            self.push(SourceRange::new(at, at + text.len()), shape(text, style, window));
+            self.push(SourceRange::new(at, at + text.len()), shape(text, style, self.theme, window));
             return;
         }
         for word in text.split_word_bounds() {
-            let shaped = shape(word, style, window);
+            let shaped = shape(word, style, self.theme, window);
             if shaped.metrics().0 <= self.width || word.graphemes(true).count() == 1 {
                 self.push(SourceRange::new(at, at + word.len()), shaped);
                 at += word.len();
             } else {
                 for grapheme in word.graphemes(true) {
                     let end = at + grapheme.len();
-                    self.push(SourceRange::new(at, end), shape(grapheme, style, window));
+                    self.push(SourceRange::new(at, end), shape(grapheme, style, self.theme, window));
                     at = end;
                 }
             }
@@ -521,13 +527,13 @@ impl Flow {
     }
 }
 
-fn shape(text: &str, style: TextStyle, window: &Window) -> Content {
+fn shape(text: &str, style: TextStyle, theme: Theme, window: &Window) -> Content {
     let mut face = window.text_style().font();
     let (font_size, color) = match style {
-        TextStyle::Prose => (BODY_SIZE, 0x222d3a),
+        TextStyle::Prose => (BODY_SIZE, theme.text),
         TextStyle::Source => {
             face = font("monospace");
-            (16., 0x79401b)
+            (16., theme.source_text)
         }
         TextStyle::Heading(level) => {
             face.weight = gpui_kit::FontWeight::BOLD;
@@ -537,13 +543,13 @@ fn shape(text: &str, style: TextStyle, window: &Window) -> Content {
                 HeadingLevel::Subsubsection => 21.,
                 _ => BODY_SIZE,
             };
-            (size, 0x17324f)
+            (size, theme.heading)
         }
     };
     let runs = [TextRun {
         len: text.len(),
         font: face,
-        color: rgb(color).into(),
+        color: color.into(),
         background_color: None,
         underline: None,
         strikethrough: None,

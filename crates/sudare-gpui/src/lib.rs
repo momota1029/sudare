@@ -6,14 +6,16 @@ mod input;
 mod layout;
 mod math;
 mod projection;
+mod theme;
 
 use gpui_kit::{
     App, ClipboardItem, Context, CursorStyle, EventEmitter, FocusHandle, Focusable, Global,
-    KeyDownEvent, MouseButton, MouseDownEvent, MouseMoveEvent, Pixels, Render, Subscription, Window, div,
-    prelude::*, px, rgb,
+    KeyDownEvent, MouseButton, MouseDownEvent, MouseMoveEvent, Pixels, Render, Rgba, Subscription,
+    Window, div, prelude::*, px,
 };
 
 pub use sudare_core::{Affinity, EditError, Selection, SourceEdit, SourcePoint, SourceRange};
+pub use theme::{CursorColors, Theme};
 use sudare_core::{EditBuffer, NodeKind};
 
 use layout::{DocumentElement, DocumentLayout, Geometry};
@@ -50,6 +52,7 @@ pub struct SudaRe {
     buffer: EditBuffer,
     mode: ViewMode,
     options: SudaReOptions,
+    theme: Theme,
     selection: Selection,
     composition: Option<Composition>,
     focus: FocusHandle,
@@ -70,6 +73,7 @@ impl SudaRe {
             buffer: EditBuffer::new(source),
             mode: ViewMode::Mixed,
             options,
+            theme: Theme::default(),
             selection: collapsed(SourcePoint::new(0, Affinity::Before)),
             composition: None,
             focus: cx.focus_handle(),
@@ -96,6 +100,20 @@ impl SudaRe {
             self.mode = mode;
             self.geometry = None;
             self.desired_x = None;
+            cx.notify();
+        }
+    }
+
+    /// Returns the current editor palette.
+    pub fn theme(&self) -> &Theme {
+        &self.theme
+    }
+
+    /// Applies a host palette and refreshes the view while retaining the active edit.
+    pub fn set_theme(&mut self, theme: Theme, cx: &mut Context<Self>) {
+        if self.theme != theme {
+            self.theme = theme;
+            self.invalidate_layout();
             cx.notify();
         }
     }
@@ -381,7 +399,7 @@ impl SudaRe {
     }
 
     fn measure(&self, width: Pixels, window: &Window) -> DocumentLayout {
-        DocumentLayout::new(&self.display_parts(), width, self.options.wrap, window)
+        DocumentLayout::new(&self.display_parts(), width, self.options.wrap, self.theme, window)
     }
 
     fn locate(
@@ -397,6 +415,19 @@ impl SudaRe {
         } else {
             self.measure(geometry.bounds.size.width, window).point_at(position, extend)
         }
+    }
+
+    fn cursor_color(&self) -> Rgba {
+        if self.mode == ViewMode::Source {
+            return self.theme.cursor;
+        }
+        // The preedit takes the style of the first source part it replaces.
+        let at = self.composition.as_ref().map_or(self.selection.head, |mark| {
+            let range = mark.source_range;
+            let affinity = if range.start == range.end { self.selection.head.affinity } else { Affinity::After };
+            SourcePoint::new(range.start, affinity)
+        });
+        self.theme.mixed_cursor(self.buffer.snapshot().nodes(), at)
     }
 
     fn display_parts(&self) -> Vec<projection::Part> {
@@ -437,7 +468,7 @@ impl Render for SudaRe {
             .w_full()
             .overflow_scroll()
             .p_6()
-            .bg(rgb(0xfffcf6))
+            .bg(self.theme.background)
             .cursor(CursorStyle::IBeam)
             .track_focus(&self.focus)
             .on_key_down(cx.listener(Self::key_down))
@@ -449,12 +480,13 @@ impl Render for SudaRe {
                 view: cx.entity(),
                 parts: self.display_parts().into(),
                 wrap: self.options.wrap,
+                theme: self.theme,
             });
         div()
             .flex()
             .flex_col()
             .size_full()
             .child(document)
-            .children(preview.map(layout::formula_preview))
+            .children(preview.map(|body| layout::formula_preview(body, self.theme)))
     }
 }
