@@ -104,6 +104,7 @@ pub(super) fn delimiter(n: &Node, c: char, height: f64, style: Style) -> Result<
             character: c,
             font: font.as_str(),
             size: 1.,
+            x_scale: 1.,
             x: 0.,
             baseline: y + m.height,
         });

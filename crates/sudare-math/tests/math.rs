@@ -122,7 +122,7 @@ fn unsupported_and_malformed_fall_back() {
         r"\unknown{x}",
         r"\begin{matrix}a&b\end{matrix}",
         r"\sqrt[3]{x}",
-        r"\hat x",
+        r"\hat",
         r"\frac{a}",
         r"\left(x",
         r"x^^2",
@@ -322,4 +322,74 @@ fn tall_radical_uses_extension_pieces_and_covers_body() {
     assert!(root.ascent > body.ascent);
     assert!(root.descent >= body.descent);
     boxes(&n, &b);
+}
+
+#[test]
+fn accents_keep_byte_ranges_and_grow_from_body() {
+    for command in [
+        "hat",
+        "bar",
+        "vec",
+        "dot",
+        "ddot",
+        "tilde",
+        "widehat",
+        "widetilde",
+        "overline",
+        "underline",
+    ] {
+        let src = format!("\\{command}{{α}}");
+        let n = parse(&src).unwrap();
+        partition(&n, &src);
+        let b = layout(&n, true).unwrap();
+        boxes(&n, &b);
+        let start = src.find('α').unwrap();
+        let range = SourceRange::new(start, start + 'α'.len_utf8());
+        let target = b.at_path(&path_for(&b, range).unwrap()).unwrap().rect;
+        let mut selection = Selection::hit(
+            &b,
+            target.x + target.width / 2.,
+            target.y + target.height / 2.,
+        )
+        .unwrap();
+        assert_eq!(selection.range(&b), Some(range));
+        while selection.range(&b) != Some(n.span) {
+            assert!(selection.grow(&b));
+        }
+        assert!(matches!(b.children[0].kind, Kind::Accent(_)));
+    }
+    let b = layout(&parse(r"\widehat{abcdefgh}").unwrap(), true).unwrap();
+    let accent = &b.children[0];
+    assert!(
+        accent
+            .primitives
+            .iter()
+            .any(|p| matches!(p, Primitive::Glyph { x_scale, .. } if *x_scale > 1.))
+    );
+}
+
+#[test]
+fn accent_uses_single_character_skew_and_rule_clearance() {
+    let b = layout(&parse(r"\hat x").unwrap(), true).unwrap();
+    let accent = &b.children[0];
+    let base = accent
+        .children
+        .iter()
+        .find(|c| c.kind != Kind::Syntax)
+        .unwrap();
+    let Primitive::Glyph { x, .. } = accent.primitives[0] else {
+        panic!()
+    };
+    let body_m = ratex_font::get_char_metrics(ratex_font::FontId::MathItalic, 'x' as u32).unwrap();
+    let hat_m = ratex_font::get_char_metrics(ratex_font::FontId::MainRegular, 'ˆ' as u32).unwrap();
+    assert!((x - ((base.width - hat_m.width) / 2. + body_m.skew)).abs() < 1e-8);
+    for src in [r"\overline{\frac{a}{b}}", r"\underline{x_g}"] {
+        let b = layout(&parse(src).unwrap(), true).unwrap();
+        let a = &b.children[0];
+        let body = a.children.iter().find(|c| c.kind != Kind::Syntax).unwrap();
+        let Primitive::Rule(r) = a.primitives[0] else {
+            panic!()
+        };
+        assert!(r.y + r.height < body.rect.y || r.y > body.rect.y + body.rect.height);
+    }
 }

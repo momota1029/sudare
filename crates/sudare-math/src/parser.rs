@@ -17,6 +17,19 @@ pub enum Variant {
     Roman,
     Bold,
 }
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Accent {
+    Hat,
+    Bar,
+    Vec,
+    Dot,
+    Ddot,
+    Tilde,
+    WideHat,
+    WideTilde,
+    Overline,
+    Underline,
+}
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Kind {
     Row,
@@ -25,6 +38,7 @@ pub enum Kind {
     Symbol(char, Class),
     Fraction,
     Root,
+    Accent(Accent),
     Style(Variant),
     Delimited,
     Scripts {
@@ -295,6 +309,22 @@ impl Parser<'_> {
                         children,
                     )],
                 )
+            }
+            "\\hat" | "\\bar" | "\\vec" | "\\dot" | "\\ddot" | "\\tilde" | "\\widehat"
+            | "\\widetilde" | "\\overline" | "\\underline" => {
+                let accent = match text.as_str() {
+                    "\\hat" => Accent::Hat,
+                    "\\bar" => Accent::Bar,
+                    "\\vec" => Accent::Vec,
+                    "\\dot" => Accent::Dot,
+                    "\\ddot" => Accent::Ddot,
+                    "\\tilde" => Accent::Tilde,
+                    "\\widehat" => Accent::WideHat,
+                    "\\widetilde" => Accent::WideTilde,
+                    "\\overline" => Accent::Overline,
+                    _ => Accent::Underline,
+                };
+                (Kind::Accent(accent), vec![self.argument()?])
             }
             "\\frac" => (Kind::Fraction, vec![self.argument()?, self.argument()?]),
             "\\sqrt" => {

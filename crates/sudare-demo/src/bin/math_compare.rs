@@ -24,6 +24,10 @@ const SAMPLES: &[&str] = &[
     r"\left\{\sqrt{\sqrt{\frac{\frac{a}{b}}{\frac{c}{d}}}}\right\}",
     r"\sqrt{\sqrt{\sqrt{\frac{\frac{a}{b}}{\frac{c}{d}}}}}",
     r"\left.\frac{a}{b}\right|",
+    r"\hat{x}+\bar{x}+\vec{v}+\dot{x}+\ddot{x}+\tilde{x}",
+    r"\widehat{abc}+\widetilde{abcdefgh}",
+    r"\overline{\frac{a}{b}}+\underline{x_g}",
+    r"\hat{α}+\widehat{x+y}",
 ];
 struct Compare {
     rows: Vec<(Entity<SelectableMath>, Entity<SelectableMath>)>,

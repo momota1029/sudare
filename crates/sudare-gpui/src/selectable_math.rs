@@ -299,14 +299,14 @@ mod tests {
     #[gpui::test]
     fn unsupported_formula_retains_ratex_then_source(cx: &mut TestAppContext) {
         let window = cx.open_window(size(px(480.), px(280.)), |_, cx| {
-            SelectableMath::new(r"\hat{x}".into(), true, MathBackend::InHouse, 24., cx)
+            SelectableMath::new(r"\sqrt[3]{x}".into(), true, MathBackend::InHouse, 24., cx)
         });
         window
             .update(cx, |view, window, _| {
                 assert!(view.root.is_none());
                 assert!(
                     Formula::new(
-                        r"\hat{x}",
+                        r"\sqrt[3]{x}",
                         24.,
                         rgb(0).into(),
                         true,

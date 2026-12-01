@@ -1,5 +1,6 @@
-use crate::{Class, Error, Kind, Node, SourceRange, Variant};
+use crate::{Accent, Class, Error, Kind, Node, SourceRange, Variant};
 use ratex_font::{FontId, get_char_metrics, get_global_metrics};
+mod accents;
 mod stretch;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
@@ -25,6 +26,7 @@ pub enum Primitive {
         character: char,
         font: &'static str,
         size: f64,
+        x_scale: f64,
         x: f64,
         baseline: f64,
     },
@@ -199,6 +201,7 @@ fn glyph(n: &Node, c: char, style: Style, forced: Option<FontId>) -> Result<BoxN
         character: c,
         font: font.as_str(),
         size: s,
+        x_scale: 1.,
         x: 0.,
         baseline: 0.,
     });
@@ -269,6 +272,7 @@ fn build(n: &Node, style: Style) -> Result<BoxNode, Error> {
         b.children.push(build(c, cs)?);
     }
     match n.kind {
+        Kind::Accent(accent) => accents::place(n, &mut b, semantic[0], accent, style)?,
         Kind::Delimited => {
             let body = semantic[1];
             let height =

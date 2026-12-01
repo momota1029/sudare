@@ -54,3 +54,14 @@ U+E001 / U+E000 / U+23B7 を組み立て、余剰高を本文上の clearance �
 [旧 glyph radical recipe](https://github.com/KaTeX/KaTeX/blob/v0.6.0/src/delimiter.js)。
 RaTeX の parser/layout は独自経路から呼び出さない。
 比較デモは \`MATH_START=0,8,16,...\` で8行ずつ撮影できる。
+
+## 第2段階: accent
+
+`hat/bar/vec/dot/ddot/tilde/widehat/widetilde/overline/underline` を
+元の引数を子に持つ accent ノードとして保持する。単一文字の nucleus は
+同じ font metric の skew を使い、複数字の body は中央に配置する。
+通常 accent の高さは body と x-height から決める。wide accent は
+Size1–4 の幅を順に選び、最大幅を越える場合だけ glyph outline を横に伸ばす。
+これは極端に長い wide accent に対する近似で、厳密な TeX のサイズ上限とは異なる。
+overline/underline は本文との間に rule thickness の3倍の空きを置く。
+選択は本文 → group → accent の元ソース範囲へ広がる。

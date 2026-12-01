@@ -5,6 +5,6 @@ mod layout;
 mod parser;
 mod selection;
 pub use layout::{BoxNode, Primitive, Rect, layout};
-pub use parser::{Class, Error, Kind, Node, Variant, parse, parse_range};
+pub use parser::{Accent, Class, Error, Kind, Node, Variant, parse, parse_range};
 pub use selection::Selection;
 pub use sudare_core::SourceRange;
