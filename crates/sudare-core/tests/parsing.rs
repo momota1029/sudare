@@ -1,0 +1,200 @@
+use proptest::prelude::*;
+use sudare_core::{DiagnosticKind, HeadingLevel, MathKind, Node, NodeKind, OpaqueReason};
+use sudare_core::{Snapshot, SourceRange, TokenKind};
+
+fn assert_partition(source: &str, spans: impl IntoIterator<Item = SourceRange>) {
+    let mut next = 0;
+    let mut rebuilt = String::new();
+    for span in spans {
+        assert_eq!(span.start, next);
+        assert!(span.start < span.end);
+        rebuilt.push_str(span.slice(source).unwrap());
+        next = span.end;
+    }
+    assert_eq!(next, source.len());
+    assert_eq!(rebuilt.as_bytes(), source.as_bytes());
+}
+
+fn assert_children(source: &str, node: &Node) {
+    let mut next = node.span.start;
+    for child in &node.children {
+        assert!(next <= child.span.start);
+        assert!(child.span.end <= node.span.end);
+        assert!(!child.span.slice(source).unwrap().is_empty());
+        assert_children(source, child);
+        next = child.span.end;
+    }
+}
+
+fn assert_lossless(source: &str) {
+    let parsed = Snapshot::parse(source.to_owned());
+    assert_eq!(parsed.source().as_bytes(), source.as_bytes());
+    assert_partition(source, parsed.tokens().iter().map(|token| token.span));
+    assert_partition(source, parsed.nodes().iter().map(|node| node.span));
+    for node in parsed.nodes() {
+        assert_children(source, node);
+    }
+    for diagnostic in parsed.diagnostics() {
+        assert!(diagnostic.span.slice(source).is_some());
+    }
+}
+
+proptest! {
+    #![proptest_config(ProptestConfig::with_cases(512))]
+
+    #[test]
+    fn arbitrary_utf8_partitions_source(source in any::<String>()) {
+        assert_lossless(&source);
+    }
+
+    #[test]
+    fn arbitrary_tex_fragments_partition_source(
+        pieces in prop::collection::vec(
+            prop::sample::select(vec![
+                "{", "}", "[", "]", "$", "\\(", "\\)", "\\[", "\\]", "\\verb|",
+                "|", "\\begin{custom}", "\\end{custom}", "\\unknown", "\\catcode",
+                "\\newcommand", "\\sqrt", "\\%", "% comment $ {", "\r\n", "\0", "字", "🦊",
+                "e\u{301}", "\\", "*", "#",
+            ]),
+            0..200,
+        )
+    ) {
+        assert_lossless(&pieces.concat());
+    }
+}
+
+#[test]
+fn synthetic_fixture_recognizes_headings_math_and_opaque_constructs() {
+    let source = include_str!("fixtures/mixed.tex");
+    assert_lossless(source);
+    let parsed = Snapshot::parse(source.into());
+    assert!(
+        parsed.diagnostics().is_empty(),
+        "{:?}",
+        parsed.diagnostics()
+    );
+
+    let headings: Vec<_> = parsed
+        .nodes()
+        .iter()
+        .filter(|node| node.kind == NodeKind::Heading(HeadingLevel::Subsection))
+        .map(|node| node.span.slice(source).unwrap())
+        .collect();
+    assert_eq!(
+        headings,
+        [
+            r"\subsection* [短い]{長い \emph{見出し}}",
+            r"\subsection{最後}"
+        ]
+    );
+
+    let math: Vec<_> = parsed
+        .nodes()
+        .iter()
+        .filter_map(|node| match node.kind {
+            NodeKind::Math(kind) => Some(kind),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        math,
+        [
+            MathKind::InlineDollar,
+            MathKind::DisplayDollar,
+            MathKind::Parentheses,
+            MathKind::Brackets
+        ]
+    );
+
+    let opaque: Vec<_> = parsed
+        .nodes()
+        .iter()
+        .filter_map(|node| match node.kind {
+            NodeKind::Opaque(reason) => Some((reason, node.span.slice(source).unwrap())),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        opaque,
+        [
+            (
+                OpaqueReason::UnknownCommand,
+                r"\unknown [a{]}b] {字 \subsection{隠す}}"
+            ),
+            (
+                OpaqueReason::UnknownEnvironment,
+                "\\begin{outer}\n  \\begin{inner} $not math$ \\end{inner}\n  % \\end{outer}\n\\end{outer}"
+            ),
+            (
+                OpaqueReason::UnknownEnvironment,
+                "\\begin{verbatim}\n% \\catcode { $ \\begin{inner}\n\\end{verbatim}"
+            ),
+            (OpaqueReason::Verbatim, r"\verb*|$ % }|"),
+        ]
+    );
+}
+
+#[test]
+fn math_closers_inside_comments_escapes_and_opaque_arguments_are_ignored() {
+    let source = "$ \\$ \\unknown[$] % $ \r\n x $$y$";
+    let parsed = Snapshot::parse(source.into());
+    assert_lossless(source);
+    assert!(parsed.diagnostics().is_empty());
+    assert_eq!(parsed.nodes().len(), 2);
+    assert_eq!(
+        parsed.nodes()[0].kind,
+        NodeKind::Math(MathKind::InlineDollar)
+    );
+    assert_eq!(parsed.nodes()[1].span.slice(source), Some("$y$"));
+    assert!(parsed.nodes()[0].children.iter().any(|node| {
+        node.kind == NodeKind::Opaque(OpaqueReason::UnknownCommand)
+            && node.span.slice(source) == Some(r"\unknown[$]")
+    }));
+    assert!(parsed.tokens().iter().any(|token| {
+        token.kind == TokenKind::Newline && token.span.slice(source) == Some("\r\n")
+    }));
+}
+
+#[test]
+fn ambiguous_suffixes_remain_source_and_line_local_verb_recovers() {
+    for (source, kind) in [
+        ("$ x % $\r\n \\\\ \r\n", DiagnosticKind::UnclosedMath),
+        ("\\unknown {字", DiagnosticKind::UnclosedGroup),
+        (
+            r"\begin{outer}\end{inner}\section{hidden}",
+            DiagnosticKind::UnclosedEnvironment,
+        ),
+        (
+            r"\catcode37=12 % \section{hidden}",
+            DiagnosticKind::UnsafeSyntax,
+        ),
+        (r"\verb|unclosed", DiagnosticKind::UnclosedVerbatim),
+    ] {
+        let parsed = Snapshot::parse(source.into());
+        assert_eq!(parsed.nodes().len(), 1);
+        assert!(matches!(parsed.nodes()[0].kind, NodeKind::Opaque(_)));
+        assert_eq!(parsed.nodes()[0].span.slice(source), Some(source));
+        assert!(
+            parsed
+                .diagnostics()
+                .iter()
+                .any(|diagnostic| diagnostic.kind == kind)
+        );
+        assert_lossless(source);
+    }
+    let source = "\\verb|open\r\n\\section{Recovered}";
+    let parsed = Snapshot::parse(source.into());
+    assert_eq!(parsed.nodes()[1].kind, NodeKind::Trivia);
+    assert_eq!(
+        parsed.nodes()[2].kind,
+        NodeKind::Heading(HeadingLevel::Section)
+    );
+}
+
+#[test]
+fn deeply_nested_source_has_bounded_tree_depth() {
+    let source = format!("{}x{}", "{".repeat(20_000), "}".repeat(20_000));
+    assert_lossless(&source);
+    let parsed = Snapshot::parse(source);
+    assert_eq!(parsed.diagnostics()[0].kind, DiagnosticKind::NestingLimit);
+}

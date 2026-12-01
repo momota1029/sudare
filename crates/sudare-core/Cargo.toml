@@ -1,0 +1,9 @@
+[package]
+name = "sudare-core"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Lossless UTF-8 source model for the SudaRe LaTeX editor"
+
+[dev-dependencies]
+proptest = { version = "1.12", default-features = false, features = ["std"] }
