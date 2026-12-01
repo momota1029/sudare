@@ -1,3 +1,7 @@
+use std::cell::OnceCell;
+
+use ratex_parser::{Mode, macro_expander::MacroExpander};
+
 use crate::{
     CommandId, Diagnostic, DiagnosticKind, HeadingLevel, MathKind, Node, NodeKind, OpaqueReason,
     SourceRange, Token, TokenKind,
@@ -6,6 +10,7 @@ use crate::{
 use crate::macros::{self, Definition, MacroExpansion, Scopes};
 
 const MAX_NESTING: usize = 64;
+const MACRO_ARGUMENTS: [Argument; 9] = [Argument::Required; 9];
 
 pub(crate) fn parse(
     source: &str,
@@ -16,6 +21,7 @@ pub(crate) fn parse(
         tokens,
         pairs: group_pairs(tokens.iter().map(|token| token.kind)),
         scopes: vec![Default::default()],
+        renderer_names: OnceCell::new(),
         expansions: Vec::new(),
         macro_budget: macros::DOCUMENT_TOKEN_BUDGET,
         diagnostics: tokens
@@ -84,6 +90,7 @@ struct Parser<'a> {
     pairs: Vec<Option<usize>>,
     diagnostics: Vec<Diagnostic>,
     scopes: Scopes<'a>,
+    renderer_names: OnceCell<MacroExpander<'static>>,
     expansions: Vec<MacroExpansion>,
     macro_budget: usize,
 }
@@ -161,7 +168,7 @@ impl<'a> Parser<'a> {
     fn command(&mut self, index: usize, limit: usize, context: Context) -> (Node, usize) {
         let name = self.text(index);
         match name {
-            "\\newcommand" => return self.macro_definition(index, limit),
+            "\\newcommand" | "\\renewcommand" => return self.macro_definition(index, limit),
             "\\begin" => {
                 return match self.environment_end(index, limit) {
                     Some(end) => self.opaque(index, end, OpaqueReason::UnknownEnvironment),
@@ -222,14 +229,14 @@ impl<'a> Parser<'a> {
     }
 
     fn macro_definition(&mut self, index: usize, limit: usize) -> (Node, usize) {
-        let Some((name, definition, end)) = self.scan_definition(index + 1, limit) else {
-            let next = self.skip_trivia(index + 1, limit);
-            let after_star = if self.at(next, limit, TokenKind::Star) {
-                next + 1
+        let Some((name, definition, end)) = self.scan_definition(index, limit) else {
+            // A renewal outside our supported syntax can change how the rest of
+            // this scope expands. Keep that source visible until the scope ends.
+            let end = if self.text(index) == "\\renewcommand" {
+                limit
             } else {
-                index + 1
+                self.unknown_definition_end(index, limit).unwrap_or(limit)
             };
-            let end = self.unknown_arguments(after_star, limit).unwrap_or(limit);
             return self.problem(
                 index,
                 end,
@@ -246,13 +253,13 @@ impl<'a> Parser<'a> {
 
     fn scan_definition(
         &self,
-        start: usize,
+        index: usize,
         limit: usize,
     ) -> Option<(&'a str, Definition<'a>, usize)> {
         use Argument::{Optional, Required};
 
         let (groups, end) = self
-            .scan_arguments(start, limit, &[Required, Optional, Required])
+            .scan_arguments(index + 1, limit, &[Required, Optional, Required])
             .ok()?;
         let name_open = groups[0];
         let name_close = self.paired_close(name_open, limit)?;
@@ -261,10 +268,18 @@ impl<'a> Parser<'a> {
             return None;
         }
         let name = self.text(name_index);
-        if matches!(name, "\\newcommand" | "\\begin" | "\\end")
+        let defined = macros::lookup(&self.scopes, name).is_some();
+        if self.text(index) == "\\renewcommand" {
+            if !defined {
+                return None;
+            }
+        } else if defined
             || command_spec(name, true).is_some()
             || command_spec(name, false).is_some()
-            || macros::lookup(&self.scopes, name).is_some()
+            || self
+                .renderer_names
+                .get_or_init(|| MacroExpander::new("", Mode::Math))
+                .is_defined(name)
         {
             return None;
         }
@@ -301,8 +316,7 @@ impl<'a> Parser<'a> {
         name: &'a str,
         arity: usize,
     ) -> (Node, usize) {
-        let required = [Argument::Required; 9];
-        let (groups, end) = match self.scan_arguments(index + 1, limit, &required[..arity]) {
+        let (groups, end) = match self.scan_arguments(index + 1, limit, &MACRO_ARGUMENTS[..arity]) {
             Ok(result) => result,
             Err((end, diagnostic)) => {
                 return self.problem(index, end, OpaqueReason::MacroExpansion, diagnostic);
@@ -430,7 +444,12 @@ impl<'a> Parser<'a> {
 
     fn math(&mut self, index: usize, limit: usize, context: Context) -> (Node, usize) {
         let (kind, open_end) = self.math_open(index, limit).unwrap();
-        let Some((close, end)) = self.math_end(open_end, limit, kind) else {
+        // Boundary scanning sees the same local definitions as the body parse.
+        // Discard its temporary bindings before parsing the confirmed body.
+        self.scopes.push(Default::default());
+        let boundary = self.math_end(open_end, limit, kind);
+        self.scopes.pop();
+        let Some((close, end)) = boundary else {
             return self.problem(
                 index,
                 limit,
@@ -463,7 +482,12 @@ impl<'a> Parser<'a> {
         Some((kind, index + width))
     }
 
-    fn math_end(&self, mut index: usize, limit: usize, math: MathKind) -> Option<(usize, usize)> {
+    fn math_end(
+        &mut self,
+        mut index: usize,
+        limit: usize,
+        math: MathKind,
+    ) -> Option<(usize, usize)> {
         use MathKind::*;
         use TokenKind::*;
 
@@ -481,6 +505,14 @@ impl<'a> Parser<'a> {
                         }
                         (_, "\\begin") => self.environment_end(index, limit)?,
                         (_, "\\end") => return None,
+                        (_, "\\newcommand" | "\\renewcommand") => {
+                            if let Some((name, definition, end)) = self.scan_definition(index, limit) {
+                                self.scopes.last_mut().expect("math scope").insert(name, definition);
+                                end
+                            } else {
+                                self.unknown_definition_end(index, limit)?
+                            }
+                        }
                         _ => self.protected_command_end(index, limit, true)?,
                     };
                 }
@@ -494,19 +526,29 @@ impl<'a> Parser<'a> {
 
     fn protected_command_end(&self, index: usize, limit: usize, math: bool) -> Option<usize> {
         let name = self.text(index);
-        let Some(spec) = command_spec(name, math) else {
-            let next = self.skip_trivia(index + 1, limit);
-            let after_command = if name == "\\newcommand" && self.at(next, limit, TokenKind::Star) {
-                next + 1
-            } else {
-                index + 1
-            };
-            return self.unknown_arguments(after_command, limit);
+        let arguments = if let Some(definition) = macros::lookup(&self.scopes, name) {
+            &MACRO_ARGUMENTS[..definition.arity]
+        } else if let Some(spec) = command_spec(name, math) {
+            spec.arguments
+        } else if matches!(name, "\\newcommand" | "\\renewcommand") {
+            return self.unknown_definition_end(index, limit);
+        } else {
+            return self.unknown_arguments(index + 1, limit);
         };
-        match self.scan_arguments(index + 1, limit, spec.arguments) {
+        match self.scan_arguments(index + 1, limit, arguments) {
             Ok((_, end)) | Err((end, DiagnosticKind::MissingArgument)) => Some(end),
             Err(_) => None,
         }
+    }
+
+    fn unknown_definition_end(&self, index: usize, limit: usize) -> Option<usize> {
+        let next = self.skip_trivia(index + 1, limit);
+        let start = if self.at(next, limit, TokenKind::Star) {
+            next + 1
+        } else {
+            index + 1
+        };
+        self.unknown_arguments(start, limit)
     }
 
     fn paired_close(&self, index: usize, limit: usize) -> Option<usize> {

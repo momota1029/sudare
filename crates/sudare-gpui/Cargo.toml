@@ -9,7 +9,7 @@ description = "A source-backed LaTeX editor view for GPUI"
 gpui-kit.workspace = true
 ratex-katex-fonts = "=0.1.16"
 ratex-layout = "=0.1.16"
-ratex-parser = "=0.1.16"
+ratex-parser.workspace = true
 ratex-types = "=0.1.16"
 sudare-core = { path = "../sudare-core" }
 ttf-parser = "0.25"

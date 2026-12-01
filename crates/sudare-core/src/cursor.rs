@@ -110,34 +110,37 @@ impl Selection {
 /// Display offsets are UTF-8 byte offsets relative to this slice.
 #[derive(Clone, Copy, Debug)]
 pub struct TextProjection<'a> {
+    source: &'a str,
     source_span: SourceRange,
-    text: &'a str,
 }
 
 impl<'a> TextProjection<'a> {
     pub fn new(source: &'a str, source_span: SourceRange) -> Result<Self, EditError> {
         source_span.validate(source)?;
-        Ok(Self {
-            source_span,
-            text: source_span.slice(source).unwrap(),
-        })
+        Ok(Self { source, source_span })
     }
 
     pub fn text(self) -> &'a str {
-        self.text
+        self.source_span.slice(self.source).unwrap()
     }
 
+    /// Maps a display byte offset to a document grapheme boundary.
+    /// Affinity can move the result outside the slice when it cuts a grapheme.
     pub fn to_source(self, point: SourcePoint) -> Result<SourcePoint, EditError> {
-        let byte = self.source_span.start + point.snap_grapheme(self.text)?.byte;
-        Ok(SourcePoint { byte, ..point })
+        point.validate(self.text())?;
+        SourcePoint::new(self.source_span.start + point.byte, point.affinity)
+            .snap_grapheme(self.source)
     }
 
+    /// Maps a source offset inside the slice to display coordinates.
+    /// A source grapheme boundary beyond an edge projects to that edge.
     pub fn to_display(self, point: SourcePoint) -> Result<SourcePoint, EditError> {
-        if !(self.source_span.start..=self.source_span.end).contains(&point.byte) {
+        let SourceRange { start, end } = self.source_span;
+        if !(start..=end).contains(&point.byte) {
             return Err(EditError::InvalidRange);
         }
-        SourcePoint::new(point.byte - self.source_span.start, point.affinity)
-            .snap_grapheme(self.text)
+        let byte = point.snap_grapheme(self.source)?.byte.clamp(start, end) - start;
+        Ok(SourcePoint { byte, ..point })
     }
 }
 

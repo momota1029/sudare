@@ -64,6 +64,7 @@ pub(crate) fn parameter(source: &str, span: SourceRange) -> Option<usize> {
 struct Piece<'a> {
     token: ExpandedToken,
     trail: Option<Rc<Trail<'a>>>,
+    depth: usize,
 }
 
 // An argument carries the trail it already had. Only newly instantiated template
@@ -120,13 +121,14 @@ pub(crate) fn expand<'a>(
                         definition: None,
                     },
                     trail: None,
+                    depth: 0,
                 })
                 .collect::<Vec<_>>(),
         );
     }
-    let arguments = pieces.iter().map(Vec::as_slice).collect::<Vec<_>>();
-    let mut tokens = Vec::new();
-    expander.call(name, &arguments, None, 0, &mut tokens)?;
+    let mut pending = Vec::new();
+    expander.push_replacement(name, &pieces, None, 0, &mut pending)?;
+    let tokens = expander.expand_pending(&mut pending)?;
     validate(source, &tokens, math)?;
     Ok(tokens)
 }
@@ -150,13 +152,13 @@ impl<'a> Expander<'a, '_> {
         Ok(())
     }
 
-    fn call(
+    fn push_replacement(
         &mut self,
         name: &'a str,
-        arguments: &[&[Piece<'a>]],
+        arguments: &[Vec<Piece<'a>>],
         parent: Option<Rc<Trail<'a>>>,
         depth: usize,
-        output: &mut Vec<ExpandedToken>,
+        pending: &mut Vec<Piece<'a>>,
     ) -> Result<(), DiagnosticKind> {
         if parent.as_deref().is_some_and(|trail| trail.contains(name)) {
             return Err(DiagnosticKind::MacroCycle);
@@ -167,18 +169,20 @@ impl<'a> Expander<'a, '_> {
         let template = lookup(self.scopes, name).expect("registered macro").body;
         self.spend(1 + template.len())?;
         let trail = Some(Rc::new(Trail { name, parent }));
-        let mut body = Vec::new();
-        for token in template {
+        // The last stack item is the next token. An expansion can take
+        // arguments from tokens already waiting behind its replacement.
+        for token in template.iter().rev() {
             if token.kind == TokenKind::Parameter {
                 let index = parameter(self.source, token.span).expect("validated parameter");
-                let argument = arguments[index];
+                let argument = &arguments[index];
                 self.spend(argument.len())?;
-                body.extend(argument.iter().cloned().map(|mut piece| {
+                pending.extend(argument.iter().rev().cloned().map(|mut piece| {
                     piece.token.definition = piece.token.definition.or(Some(token.span));
+                    piece.depth = piece.depth.max(depth + 1);
                     piece
                 }));
             } else {
-                body.push(Piece {
+                pending.push(Piece {
                     token: ExpandedToken {
                         kind: token.kind,
                         origin: token.span,
@@ -186,46 +190,59 @@ impl<'a> Expander<'a, '_> {
                         definition: Some(token.span),
                     },
                     trail: trail.clone(),
+                    depth: depth + 1,
                 });
             }
         }
-        self.expand_body(&body, depth + 1, output)
+        Ok(())
     }
 
-    fn expand_body(
+    fn expand_pending(
         &mut self,
-        body: &[Piece<'a>],
-        depth: usize,
-        output: &mut Vec<ExpandedToken>,
-    ) -> Result<(), DiagnosticKind> {
-        let pairs = group_pairs(body.iter().map(|piece| piece.token.kind));
-        let mut index = 0;
-        while let Some(piece) = body.get(index) {
-            index += 1;
+        pending: &mut Vec<Piece<'a>>,
+    ) -> Result<Vec<ExpandedToken>, DiagnosticKind> {
+        let mut output = Vec::new();
+        while let Some(piece) = pending.pop() {
             if piece.token.kind == TokenKind::ControlWord {
                 let name = piece.token.origin.slice(self.source).expect("token origin");
                 if let Some(definition) = lookup(self.scopes, name) {
-                    let mut arguments = Vec::with_capacity(definition.arity);
-                    for _ in 0..definition.arity {
-                        while body.get(index).is_some_and(|p| p.token.kind.is_trivia()) {
-                            index += 1;
-                        }
-                        let close = pairs
-                            .get(index)
-                            .copied()
-                            .flatten()
-                            .filter(|_| body[index].token.kind == TokenKind::OpenBrace)
-                            .ok_or(DiagnosticKind::InvalidMacroExpansion)?;
-                        arguments.push(&body[index + 1..close]);
-                        index = close + 1;
-                    }
-                    self.call(name, &arguments, piece.trail.clone(), depth, output)?;
+                    let arguments = (0..definition.arity)
+                        .map(|_| Self::take_group(pending))
+                        .collect::<Result<Vec<_>, _>>()?;
+                    self.push_replacement(name, &arguments, piece.trail, piece.depth, pending)?;
                     continue;
                 }
             }
             output.push(piece.token);
         }
-        Ok(())
+        Ok(output)
+    }
+
+    fn take_group(pending: &mut Vec<Piece<'a>>) -> Result<Vec<Piece<'a>>, DiagnosticKind> {
+        let error = DiagnosticKind::InvalidMacroExpansion;
+        while pending.last().is_some_and(|piece| piece.token.kind.is_trivia()) {
+            pending.pop();
+        }
+        if pending.pop().ok_or(error)?.token.kind != TokenKind::OpenBrace {
+            return Err(error);
+        }
+
+        let mut depth = 1;
+        let mut group = Vec::new();
+        while let Some(piece) = pending.pop() {
+            match piece.token.kind {
+                TokenKind::OpenBrace => depth += 1,
+                TokenKind::CloseBrace => {
+                    depth -= 1;
+                    if depth == 0 {
+                        return Ok(group);
+                    }
+                }
+                _ => {}
+            }
+            group.push(piece);
+        }
+        Err(error)
     }
 }
 

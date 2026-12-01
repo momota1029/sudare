@@ -66,7 +66,7 @@ pub(crate) fn parts(snapshot: &Snapshot, selection: Selection, mixed: bool, math
                             text: node.span.slice(source).unwrap().to_owned(),
                             kind: PartKind::Math {
                                 spans,
-                                body: math_body(snapshot, spans.body).into_owned(),
+                                body: math_body(snapshot, node, spans.body).into_owned(),
                             },
                             block: display,
                         });
@@ -107,30 +107,57 @@ fn push_text(
     parts.push(Part { span, text: text.to_owned(), kind: PartKind::Text(style), block });
 }
 
-fn math_body(snapshot: &Snapshot, body: SourceRange) -> Cow<'_, str> {
+fn math_body<'a>(snapshot: &'a Snapshot, node: &Node, body: SourceRange) -> Cow<'a, str> {
+    fn collect_definitions<'a>(
+        node: &Node,
+        replacements: &mut Vec<(SourceRange, Option<&'a [sudare_core::ExpandedToken]>)>,
+    ) {
+        for child in &node.children {
+            if child.kind == NodeKind::MacroDefinition {
+                replacements.push((child.span, None));
+            }
+            collect_definitions(child, replacements);
+        }
+    }
+
     let source = snapshot.source();
     let expansions = snapshot.expansions();
     let first = expansions.partition_point(|expansion| expansion.invocation.start < body.start);
-    let mut relevant = expansions[first..]
-        .iter()
-        .take_while(|expansion| expansion.invocation.end <= body.end)
-        .peekable();
-    if relevant.peek().is_none() {
+    let mut replacements = Vec::new();
+    collect_definitions(node, &mut replacements);
+    replacements.extend(
+        expansions[first..]
+            .iter()
+            .take_while(|expansion| expansion.invocation.end <= body.end)
+            .map(|expansion| (expansion.invocation, Some(expansion.tokens.as_slice()))),
+    );
+    if replacements.is_empty() {
         return Cow::Borrowed(body.slice(source).unwrap());
     }
+    replacements.sort_unstable_by_key(|(span, _)| span.start);
 
     let mut result = String::new();
     let mut cursor = body.start;
-    for expansion in relevant {
-        result.push_str(&source[cursor..expansion.invocation.start]);
-        for token in &expansion.tokens {
-            result.push_str(token.origin.slice(source).unwrap());
-            // Keep a control word from merging with letters in the next token.
-            if token.kind == sudare_core::TokenKind::ControlWord {
-                result.push(' ');
+    for (span, expansion) in replacements {
+        result.push_str(&source[cursor..span.start]);
+        if let Some(tokens) = expansion {
+            for token in tokens {
+                result.push_str(token.origin.slice(source).unwrap());
+                // Keep a control word from merging with letters in the next token.
+                if token.kind == sudare_core::TokenKind::ControlWord {
+                    result.push(' ');
+                }
             }
+        } else if snapshot.tokens()
+            .get(snapshot.tokens().partition_point(|token| token.span.end < span.start))
+            .is_some_and(|token| {
+                token.span.end == span.start && token.kind == sudare_core::TokenKind::ControlWord
+            })
+        {
+            // A definition produces no glyphs but still separates source tokens.
+            result.push(' ');
         }
-        cursor = expansion.invocation.end;
+        cursor = span.end;
     }
     result.push_str(&source[cursor..body.end]);
     Cow::Owned(result)
@@ -191,6 +218,23 @@ mod tests {
             assert_eq!(math_step(node, selection, forward, false), Some(spans.inside(entry)));
             assert_eq!(math_step(node, selection, forward, true), Some(spans.outside(exit)));
         }
+    }
+
+    #[test]
+    fn formula_preview_uses_scoped_definitions_without_sending_them_to_ratex() {
+        let source = concat!(
+            r"\newcommand{\foo}{a}",
+            r"$\alpha\renewcommand{\foo}{b}x+\foo+{\renewcommand{\foo}{c}\foo}+\foo$",
+            r" $\foo$",
+        );
+        let snapshot = Snapshot::parse(source.into());
+        let parts = parts(&snapshot, caret(0, Affinity::Before), true, true);
+        let bodies: Vec<_> = parts.iter().filter_map(|part| match &part.kind {
+            PartKind::Math { body, .. } => Some(body.as_str()),
+            _ => None,
+        }).collect();
+        assert_eq!(bodies, [r"\alpha x+b+{c}+b", "a"]);
+        assert!(bodies.iter().all(|body| ratex_parser::parse(body).is_ok()));
     }
 
     #[test]

@@ -127,3 +127,115 @@ proptest! {
         }
     }
 }
+
+#[test]
+fn renewal_uses_the_new_definition_and_respects_scope() {
+    let source = concat!(
+        r"\newcommand{\foo}{a} $\foo$ ",
+        r"{\renewcommand{\foo}[1]{#1^2} $\foo{x}$} $\foo$ ",
+        r"\renewcommand{\foo}{b}$\foo$ tail",
+    );
+    let snapshot = Snapshot::parse(source.into());
+    assert!(snapshot.diagnostics().is_empty());
+    assert_eq!(snapshot.source(), source);
+    let expanded: Vec<_> = snapshot.expansions().iter()
+        .map(|expansion| spelling(source, expansion))
+        .collect();
+    assert_eq!(expanded, ["a", "x^2", "a", "b"]);
+}
+
+#[test]
+fn unsupported_renewal_keeps_the_affected_scope_visible() {
+    let source = r"\newcommand{\foo}{a}{\renewcommand{\foo}[1][x]{#1}$\foo$}$\foo$";
+    let snapshot = Snapshot::parse(source.into());
+    assert_eq!(snapshot.diagnostics().len(), 1);
+    assert_eq!(snapshot.diagnostics()[0].kind, DiagnosticKind::InvalidMacroDefinition);
+    assert_eq!(snapshot.expansions().len(), 1);
+    let expansion = &snapshot.expansions()[0];
+    assert_eq!(expansion.invocation.start, source.rfind(r"\foo").unwrap());
+    assert_eq!(spelling(source, expansion), "a");
+    assert_eq!(
+        snapshot.nodes()[1].children[0].kind,
+        NodeKind::Opaque(OpaqueReason::MacroExpansion)
+    );
+}
+
+#[test]
+fn known_macros_leave_literal_brackets_outside_their_arguments() {
+    let cases = [
+        (r"\newcommand{\z}{a}$\z[x$ tail", r"$\z[x$", "a"),
+        (r"\newcommand{\id}[1]{#1}$\id{x}[y$ tail", r"$\id{x}[y$", "x"),
+        (r"$\newcommand{\z}{b}\z[x$ tail", r"$\newcommand{\z}{b}\z[x$", "b"),
+        (r"{\newcommand{\z}{c}$\z[x$ tail}", r"$\z[x$", "c"),
+        (r"\newcommand{\z}[1]{#1}$\renewcommand{\z}{d}\z[x$ tail",
+            r"$\renewcommand{\z}{d}\z[x$", "d"),
+    ];
+    for (source, formula, value) in cases {
+        let snapshot = Snapshot::parse(source.into());
+        assert_eq!(snapshot.source(), source);
+        assert!(snapshot.diagnostics().is_empty(), "{source}");
+        let nodes = if source.starts_with('{') {
+            &snapshot.nodes()[0].children[..]
+        } else {
+            snapshot.nodes()
+        };
+        let index = nodes.iter().position(|node| node.math_spans().is_some()).unwrap();
+        assert_eq!(nodes[index].span.slice(source), Some(formula));
+        assert!(nodes[index].math_has_supported_syntax());
+        assert_eq!(nodes[index + 1].kind, NodeKind::Trivia);
+        assert_eq!(nodes[index + 2].span.slice(source), Some("tail"));
+        assert_eq!(snapshot.expansions().len(), 1);
+        assert_eq!(spelling(source, &snapshot.expansions()[0]), value);
+    }
+
+    let source = r"$\newcommand{\z}{a}\z[x$ $\z[x]$";
+    let snapshot = Snapshot::parse(source.into());
+    assert!(snapshot.nodes()[0].math_has_supported_syntax());
+    assert!(!snapshot.nodes()[2].math_has_supported_syntax());
+}
+
+#[test]
+fn newcommand_rejects_renderer_names_and_visible_macro_names() {
+    for name in [r"\zeta", r"\overset", r"\dfrac", r"\newcommand", r"\renewcommand"] {
+        let source = format!(r"\newcommand{{{name}}}{{X}} {name}");
+        let snapshot = Snapshot::parse(source);
+        assert_eq!(snapshot.diagnostics()[0].kind, DiagnosticKind::InvalidMacroDefinition);
+        assert!(snapshot.expansions().is_empty(), "{name}");
+    }
+
+    let source = r"\newcommand{\foo}{a}{\newcommand{\foo}{b}$\foo$}$\foo$";
+    let snapshot = Snapshot::parse(source.into());
+    assert_eq!(snapshot.diagnostics()[0].kind, DiagnosticKind::InvalidMacroDefinition);
+    assert_eq!(snapshot.expansions().len(), 2);
+    assert!(snapshot.expansions().iter().all(|expansion| spelling(source, expansion) == "a"));
+}
+
+#[test]
+fn replacement_can_take_group_arguments_from_its_callers_remaining_tokens() {
+    let source = concat!(
+        r"\newcommand{\id}[1]{#1}",
+        r"\newcommand{\alias}{\id}",
+        r"\newcommand{\wrap}[1]{\alias{#1}+{\alias{x}}}",
+        r"$\wrap{y}$",
+    );
+    let snapshot = Snapshot::parse(source.into());
+    assert!(snapshot.diagnostics().is_empty());
+    assert_eq!(snapshot.expansions().len(), 1);
+    let expansion = &snapshot.expansions()[0];
+    assert_eq!(expansion.invocation.slice(source), Some(r"\wrap{y}"));
+    assert_eq!(spelling(source, expansion), "y+{x}");
+    let y = expansion.tokens[0];
+    assert_eq!(y.origin.slice(source), Some("y"));
+    assert_eq!(y.argument, Some(y.origin));
+    assert_eq!(y.definition.unwrap().slice(source), Some("#1"));
+    assert_eq!(expansion.hit_span(0), Some(y.origin));
+    let x = expansion.tokens[3];
+    assert_eq!(x.origin.slice(source), Some("x"));
+    assert!(x.argument.is_none());
+    assert_eq!(expansion.hit_span(3), Some(expansion.invocation));
+
+    let source = r"\newcommand{\id}[1]{#1}\newcommand{\alias}{\id}\newcommand{\wrap}{\alias{x}}\wrap";
+    let snapshot = Snapshot::parse(source.into());
+    assert!(snapshot.diagnostics().is_empty());
+    assert_eq!(spelling(source, &snapshot.expansions()[0]), "x");
+}

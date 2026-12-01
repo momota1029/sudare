@@ -37,6 +37,28 @@ fn navigation_and_projection_use_extended_graphemes() {
 }
 
 #[test]
+fn projection_snaps_against_the_document_when_a_slice_cuts_a_grapheme() {
+    for (source, span, offset, before, after) in [
+        ("{\u{301}x}", SourceRange::new(1, 4), 0, 0, 3),
+        ("$\u{301}x$", SourceRange::new(1, 4), 0, 0, 3),
+        ("a\r\nb", SourceRange::new(0, 2), 2, 1, 3),
+        ("👩‍🔬x", SourceRange::new(4, 12), 3, 0, 11),
+        ("🇦🇧🇨🇩", SourceRange::new(4, 16), 4, 8, 8),
+    ] {
+        let projection = TextProjection::new(source, span).unwrap();
+        for (affinity, expected) in [(Before, before), (After, after)] {
+            let display = SourcePoint::new(offset, affinity);
+            let snapped = projection.to_source(display).unwrap();
+            assert_eq!(snapped, SourcePoint::new(expected, affinity), "{source:?}");
+            let original = SourcePoint::new(span.start + offset, affinity);
+            let projected = projection.to_display(original).unwrap();
+            assert_eq!(projected.byte, expected.clamp(span.start, span.end) - span.start);
+            assert_eq!(projection.to_source(projected), Ok(snapped));
+        }
+    }
+}
+
+#[test]
 fn headings_and_math_map_to_original_bytes() {
     let source = r"猫\subsection*[short]{題名} \(\frac{a}{b}\)";
     let snapshot = Snapshot::parse(source.into());
