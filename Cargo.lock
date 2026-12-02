@@ -5585,6 +5585,7 @@ name = "sudare-demo"
 version = "0.1.0"
 dependencies = [
  "gpui-kit",
+ "sudare-core",
  "sudare-gpui",
 ]
 

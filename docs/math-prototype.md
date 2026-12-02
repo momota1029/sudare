@@ -16,9 +16,9 @@
 
 独自 layout は KaTeX の em 単位 metrics を `ratex-font 0.1.16` の `get_char_metrics` / `get_global_metrics` から読む。これは RaTeX と同じ生成済み metric table であり、RaTeX の parser/layout の呼出しではない。既存の `ratex-katex-fonts` から OFL フォントを読み、GPUI adapter が `ttf-parser` で outline を描く。既存のライセンス文書と通知を維持する。
 
-TeX Appendix G を参考にした近似: atom class 間の mu spacing、単項 binary の再分類、math axis、分数の上下 shift と rule clearance、script の 1/0.7/0.5 倍率と上下の最小隙間、italic correction、大演算子と limits。精密な cramped style、delimiter/radical の伸張組立、全数式用フォントコマンドは未実装。根号は Size1–3 の固定 glyph、left/right は固定サイズ。小文字 Greek の roman は通常 math italic、bold は Math-BoldItalic を使用する。
+TeX Appendix G を参考にした近似: atom class 間の mu spacing、単項 binary の再分類、math axis、分数の上下 shift と rule clearance、script の 1/0.7/0.5 倍率と上下の最小隙間、italic correction、大演算子と limits。delimiter/radical は Main/Size1–4 と extension piece を使用する。精密な cramped style、全数式用フォントコマンドは未実装。小文字 Greek の roman は通常 math italic、bold は Math-BoldItalic を使用する。
 
-対応: ASCII 文字・数字、Greek、一般的な binary/relation、frac、上下添字、sqrt、left/right、mathrm/mathbf、sum/int と limits/nolimits。添字・引数は group または一個の atom。matrix、accent、text、color、root index、任意のマクロは未対応。入力は数式本文 64 KiB、構文の深さ 64 まで。
+対応: ASCII 文字・数字、Greek、binary/relation と矢印、frac、上下添字、sqrt、left/right、accent、mathrm/mathbf、text 基本、sum/int と limits/nolimits、sin/cos/log/lim、明示間隔、行列と display 環境。添字・引数は group または一個の atom。color、root index、任意のマクロは未対応。入力は数式本文 64 KiB、構文の深さ 64 まで。
 
 未対応・不正構文・glyph metric 不足では式全体を従来の `Formula::new`（RaTeX）へ渡す。RaTeX も失敗したら原文を表示する。その場合は構造選択を付けない。既存の RaTeX 描画を除去・変更しない。
 
@@ -37,7 +37,7 @@ CARGO_TARGET_DIR=/var/tmp/sudare-math-build/target TMPDIR=/var/tmp/sudare-math-b
 
 Linux で linker 名が不足する場合は libxcb.so.1、libxkbcommon.so.0、libxkbcommon-x11.so.0 への .so alias を一時ディレクトリに作り、LIBRARY_PATH に渡す。撮影は Xvfb 3840×2160×24 / 96 DPI と Mesa lavapipe。ソケットが使えなければ exit 77。終了後は作成した private target/tmp/link ディレクトリを削除する。
 
-比較画面は固定幅・固定行高の実験用。15 の対応例と RaTeX/source fallback の各一例を並べる。通常エディタへの埋込み、IME、ドラッグ、アクセシビリティ、Windows 実機はこの試作の検証対象外。
+比較画面は固定幅・内容に応じた行高の実験用。初期15例を保った53例を8行ずつ並べ、RaTeX/source fallback も含む。通常エディタへの埋込み、IME、ドラッグ、アクセシビリティ、Windows 実機はこの試作の検証対象外。
 
 ## 第2段階: 伸張 delimiter と根号
 
@@ -95,3 +95,26 @@ canvas は組版済み Formula の実高に上下24pxを加えた高さ（最小
 選択状態ラベル24pxを別に確保する。デモ行も固定高を廃止した。
 描画時の baseline 原点をクリック変換と共有し、4行の行列の8セルに対して
 画面座標から元 byte range への hit をテストする。RaTeX fallback も同じ高さ計算を使う。
+
+## 第2段階: 文書内 display block
+
+`parse_document_node(snapshot, block)` は sudare-core の既存 Node を受け取る。
+`Math(Brackets/DisplayDollar)` の `math_spans()` を使い、本文を cell/row、
+開閉記号を含む全体を Equation 環境ノードにする。環境は core が既にまとめた
+`Opaque(UnknownEnvironment)` の範囲を使う。文書の境界スキャナは追加しない。
+`SelectableMath::set_document` は本文 range に加えて完全な display block range
+も受け付ける。比較デモの41行目以降は日本語の前後文を持つ文書内の絶対範囲を渡す。
+
+対応環境: equation / equation*、align / align*、gather / gather*、
+multline / multline*、split、aligned、alignedat（必須の列ペア数1〜32のみ）。
+display は display style の分数・sum を使う。align/aligned/split は
+右/左を交互に揃える。gather は中央、multline は最初を左・最後を右・中間を中央に
+置く。ただし版面の幅は API にないため、multline と tag の右端は環境の自然幅。
+tag は括弧付きの基本 text として表示し、nonumber/notag/label は非描画の範囲に残す。
+自動式番号・label の参照解決は未実装。optional placement、任意 row skip、
+tag*、intertext、複数 tag、複雑な tag の中身は fallback。
+core の通常文書エディタへの自動埋込みは行わず、独立コンポーネントの opt-in を維持する。
+
+53例の比較と文書 byte range の選択を `scripts/math-shot.py` で取得する。
+`MATH_START=40` と `48` は追加 display 例。RaTeX が source fallback に戻る行では
+右列を組版品質の比較基準にできない。自動式番号を出す RaTeX との番号の差も仕様差。

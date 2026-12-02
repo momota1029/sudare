@@ -8,3 +8,4 @@ publish = false
 [dependencies]
 gpui-kit.workspace = true
 sudare-gpui = { path = "../sudare-gpui" }
+sudare-core = { path = "../sudare-core" }

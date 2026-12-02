@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Capture the actual GPUI comparison with Xvfb + Mesa lavapipe.
-Usage: python3 scripts/math-shot.py /var/tmp/.../debug/math_compare OUTPUT_DIR
+Usage: python3 scripts/math-shot.py /var/tmp/.../debug/math_compare OUTPUT_DIR [CHECKS_JSON]
+MATH_START selects the first sample (0-based); eight samples appear per page.
 Requires Xvfb, xdotool, ImageMagick import. Exit 77 means unavailable sockets.
 """
 import os

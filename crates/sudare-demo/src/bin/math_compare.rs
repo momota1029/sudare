@@ -44,6 +44,19 @@ const SAMPLES: &[&str] = &[
     r"\begin{aligned}a&=b+c\\xyz&=d\end{aligned}",
     r"\begin{pmatrix}\begin{matrix}a\\b\end{matrix}&c\\d&e\end{pmatrix}",
     r"\begin{bmatrix}a&b\\c&d\\e&f\\g&h\end{bmatrix}",
+    r"\[\sum_{i=1}^n\frac{1}{i}\]",
+    r"$$\frac{a+b}{c+d}=x$$",
+    r"\begin{equation}\frac{a}{b}=c\tag{A}\label{eq:a}\end{equation}",
+    r"\begin{align}a+b&=c+d\\&=e+f\\&=g\end{align}",
+    r"\begin{align*}f(x)&=\frac{1}{1+\frac{1}{x}}\\&=\frac{x}{x+1}\end{align*}",
+    r"\begin{align}f(x)&=\begin{cases}x&x>0\\0&x\le0\end{cases}\\g(x)&=f(x)+1\end{align}",
+    r"\begin{split}a+b&=c\\&=d+e\end{split}",
+    r"\begin{alignedat}{2}a&=b&c&=d\\xyz&=w&u&=v\end{alignedat}",
+    r"\begin{gather*}a+b=c\\\sum_{i=1}^n i=\frac{n(n+1)}{2}\end{gather*}",
+    r"\begin{multline}a+b+c+d\\=e+f\\=g\end{multline}",
+    r"\[\begin{aligned}x&=\frac{a}{b}\\y&=\sum_{i=1}^{n}i\end{aligned}\]",
+    r"\begin{align}a&=b\tag{1}\label{eq:first}\\c&=d\nonumber\notag\end{align}",
+    r"\[\sqrt[3]{x}\]",
 ];
 struct Compare {
     rows: Vec<(Entity<SelectableMath>, Entity<SelectableMath>)>,
@@ -59,13 +72,28 @@ impl Compare {
             .iter()
             .skip(start)
             .take(8)
-            .map(|source| {
+            .enumerate()
+            .map(|(local, source)| {
+                let contextual = start + local >= 40;
+                let document = if contextual {
+                    format!("日本語\n{source}\n結び")
+                } else {
+                    (*source).into()
+                };
+                let offset = if contextual { "日本語\n".len() } else { 0 };
+                let range = sudare_core::SourceRange::new(offset, offset + source.len());
                 (
                     cx.new(|cx| {
-                        SelectableMath::new((*source).into(), true, MathBackend::InHouse, 28., cx)
+                        let mut view =
+                            SelectableMath::new(String::new(), true, MathBackend::InHouse, 28., cx);
+                        view.set_document(document.clone(), range, cx);
+                        view
                     }),
                     cx.new(|cx| {
-                        SelectableMath::new((*source).into(), true, MathBackend::RaTeX, 28., cx)
+                        let mut view =
+                            SelectableMath::new(String::new(), true, MathBackend::RaTeX, 28., cx);
+                        view.set_document(document.clone(), range, cx);
+                        view
                     }),
                 )
             })

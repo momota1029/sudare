@@ -229,6 +229,18 @@ fn build(n: &Node, style: Style) -> Result<BoxNode, Error> {
     if let Kind::Matrix(kind) = n.kind {
         return matrix::build_matrix(n, kind, style);
     }
+    if n.kind != Kind::MatrixCell && n.children.iter().any(|c| c.kind == Kind::Tag) {
+        return Err(Error {
+            span: n.span,
+            reason: "tag requires an environment cell",
+        });
+    }
+    if n.children.iter().filter(|c| c.kind == Kind::Tag).count() > 1 {
+        return Err(Error {
+            span: n.span,
+            reason: "duplicate tag",
+        });
+    }
     let s = style.scale();
     let m = get_global_metrics(style.level);
     if let Kind::Space(mu) = n.kind {
@@ -302,6 +314,21 @@ fn build(n: &Node, style: Style) -> Result<BoxNode, Error> {
         b.children.push(build(c, cs)?);
     }
     match n.kind {
+        Kind::Tag => {
+            let left = glyph(n, '(', style, Some(FontId::MainRegular))?;
+            let mut right = glyph(n, ')', style, Some(FontId::MainRegular))?;
+            b.width = left.width;
+            for &i in &semantic {
+                b.children[i].translate(b.width, 0.);
+                b.width += b.children[i].width;
+            }
+            right.translate(b.width, 0.);
+            b.width += right.width;
+            b.include(&left);
+            b.include(&right);
+            b.primitives.extend(left.primitives);
+            b.primitives.extend(right.primitives);
+        }
         Kind::Accent(accent) => accents::place(n, &mut b, semantic[0], accent, style)?,
         Kind::Delimited => {
             let body = semantic[1];
@@ -430,7 +457,7 @@ fn build(n: &Node, style: Style) -> Result<BoxNode, Error> {
         _ => {
             let mut classes: Vec<_> = semantic
                 .iter()
-                .filter(|&&i| !matches!(n.children[i].kind, Kind::Space(_)))
+                .filter(|&&i| !matches!(n.children[i].kind, Kind::Space(_) | Kind::Tag))
                 .map(|&i| class(&n.children[i]))
                 .collect();
             // TeX reclassifies unary/trailing binary operators as ordinary atoms.
@@ -449,6 +476,9 @@ fn build(n: &Node, style: Style) -> Result<BoxNode, Error> {
             }
             let mut j = 0;
             for &i in &semantic {
+                if n.children[i].kind == Kind::Tag {
+                    continue;
+                }
                 if matches!(n.children[i].kind, Kind::Space(_)) {
                     b.children[i].translate(b.width, 0.);
                     b.width += b.children[i].width;

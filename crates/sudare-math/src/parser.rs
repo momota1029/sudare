@@ -25,6 +25,21 @@ pub enum MatrixKind {
     Bars,
     Cases,
     Aligned,
+    AlignedAt(u8),
+    Equation,
+    Gather,
+    Multline,
+}
+impl MatrixKind {
+    pub fn display(self) -> bool {
+        matches!(
+            self,
+            Self::Aligned | Self::AlignedAt(_) | Self::Equation | Self::Gather | Self::Multline
+        )
+    }
+    pub fn alternating(self) -> bool {
+        matches!(self, Self::Aligned | Self::AlignedAt(_))
+    }
 }
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Accent {
@@ -52,6 +67,7 @@ pub enum Kind {
     Space(i16),
     Text,
     TextChar(char),
+    Tag,
     Fraction,
     Root,
     Accent(Accent),
@@ -326,6 +342,24 @@ impl Parser<'_> {
                     )],
                 )
             }
+            "\\tag" => {
+                let mut tag = self.text_group(start)?;
+                tag.kind = Kind::Tag;
+                return Ok(tag);
+            }
+            "\\label" => {
+                self.text_group(start)?;
+                return Ok(Node::leaf(
+                    Kind::Syntax,
+                    SourceRange::new(start, self.consumed()),
+                ));
+            }
+            "\\nonumber" | "\\notag" => {
+                return Ok(Node::leaf(
+                    Kind::Syntax,
+                    SourceRange::new(start, self.consumed()),
+                ));
+            }
             "\\begin" => return self.matrix(start),
             "\\text" => return self.text_group(start),
             "\\sin" | "\\cos" | "\\log" | "\\lim" => {
@@ -455,7 +489,19 @@ impl Parser<'_> {
             "bmatrix" => MatrixKind::Brackets,
             "vmatrix" => MatrixKind::Bars,
             "cases" => MatrixKind::Cases,
-            "aligned" => MatrixKind::Aligned,
+            "aligned" | "align" | "align*" | "split" => MatrixKind::Aligned,
+            "alignedat" => {
+                let columns = self
+                    .environment_name()?
+                    .parse::<u8>()
+                    .ok()
+                    .filter(|n| *n > 0 && *n <= 32)
+                    .ok_or_else(|| self.error("alignedat pair count must be 1..32"))?;
+                MatrixKind::AlignedAt(columns)
+            }
+            "equation" | "equation*" => MatrixKind::Equation,
+            "gather" | "gather*" => MatrixKind::Gather,
+            "multline" | "multline*" => MatrixKind::Multline,
             _ => return Err(self.error("unsupported environment")),
         };
         let mut rows = vec![];
@@ -479,6 +525,16 @@ impl Parser<'_> {
             ));
             if cells.len() > 64 || rows.len() > 128 {
                 return Err(self.error("matrix size limit"));
+            }
+            if cells.len()
+                > match kind {
+                    MatrixKind::Equation | MatrixKind::Gather | MatrixKind::Multline => 1,
+                    MatrixKind::AlignedAt(n) => n as usize * 2,
+                    _ if name == "split" => 2,
+                    _ => 64,
+                }
+            {
+                return Err(self.error("too many environment columns"));
             }
             if self.text() == "&" {
                 self.pos += 1;
@@ -510,6 +566,19 @@ impl Parser<'_> {
                 return Err(self.error("mismatched environment"));
             }
             break;
+        }
+        if kind == MatrixKind::Equation && rows.len() != 1 {
+            return Err(self.error("equation requires one row"));
+        }
+        for row in &rows {
+            let tags = row
+                .semantic_children()
+                .flat_map(|c| c.children.iter())
+                .filter(|c| c.kind == Kind::Tag)
+                .count();
+            if tags > 1 || (!kind.display() && tags > 0) {
+                return Err(self.error("unsupported tag placement"));
+            }
         }
         Ok(Node::branch(
             Kind::Matrix(kind),
@@ -726,4 +795,64 @@ fn symbol(text: &str) -> Option<(char, Class)> {
         _ => return None,
     };
     Some((if c == '-' { '−' } else { c }, class))
+}
+
+/// Find an existing sudare-core block by its absolute source range.
+/// The core parser remains responsible for document boundaries.
+pub fn document_node(snapshot: &Snapshot, range: SourceRange) -> Option<&sudare_core::Node> {
+    fn find(nodes: &[sudare_core::Node], range: SourceRange) -> Option<&sudare_core::Node> {
+        for n in nodes {
+            if n.span == range {
+                return Some(n);
+            }
+            if n.span.start <= range.start && n.span.end >= range.end {
+                if let Some(found) = find(&n.children, range) {
+                    return Some(found);
+                }
+            }
+        }
+        None
+    }
+    find(snapshot.nodes(), range)
+}
+
+/// Parse a display block already delimited by sudare-core. Opening/closing
+/// syntax belongs to the returned environment; offsets address the document.
+pub fn parse_document_node(snapshot: &Snapshot, block: &sudare_core::Node) -> Result<Node, Error> {
+    use sudare_core::{MathKind, NodeKind, OpaqueReason};
+    match block.kind {
+        NodeKind::Math(MathKind::Brackets | MathKind::DisplayDollar) => {
+            let spans = block.math_spans().ok_or(Error {
+                span: block.span,
+                reason: "invalid display block",
+            })?;
+            let mut cell = parse_range(snapshot, spans.body)?;
+            cell.kind = Kind::MatrixCell;
+            let row = Node::branch(Kind::MatrixRow, spans.body, vec![cell]);
+            Ok(Node::branch(
+                Kind::Matrix(MatrixKind::Equation),
+                spans.whole,
+                vec![row],
+            ))
+        }
+        NodeKind::Opaque(OpaqueReason::UnknownEnvironment) => {
+            let parsed = parse_range(snapshot, block.span)?;
+            let valid = {
+                let mut children = parsed.semantic_children();
+                matches!((children.next(), children.next()), (Some(n), None) if matches!(n.kind, Kind::Matrix(_)))
+            };
+            if valid {
+                Ok(parsed)
+            } else {
+                Err(Error {
+                    span: block.span,
+                    reason: "not a supported math environment",
+                })
+            }
+        }
+        _ => Err(Error {
+            span: block.span,
+            reason: "not a display block",
+        }),
+    }
 }

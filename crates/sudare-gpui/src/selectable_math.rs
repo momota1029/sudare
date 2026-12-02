@@ -20,6 +20,8 @@ pub enum MathBackend {
 pub struct SelectableMath {
     source: String,
     range: SourceRange,
+    formula_range: SourceRange,
+    formula_display: bool,
     root: Option<Rc<BoxNode>>,
     selection: Option<Selection>,
     backend: MathBackend,
@@ -41,6 +43,8 @@ impl SelectableMath {
         let mut this = Self {
             source: String::new(),
             range,
+            formula_range: range,
+            formula_display: display,
             root: None,
             selection: None,
             backend,
@@ -52,10 +56,29 @@ impl SelectableMath {
         this.set_document(source, range, cx);
         this
     }
-    /// range identifies the unexpanded math body inside source, with absolute UTF-8 offsets.
+    /// range identifies an unexpanded math body or a complete core display block.
+    /// Both use absolute UTF-8 offsets; a full block keeps its opening/closing syntax.
     pub fn set_document(&mut self, source: String, range: SourceRange, cx: &mut Context<Self>) {
+        let snapshot = Snapshot::parse(source.clone());
+        let block = sudare_math::document_node(&snapshot, range);
+        let display_block = block.filter(|n| {
+            matches!(
+                n.kind,
+                sudare_core::NodeKind::Math(
+                    sudare_core::MathKind::Brackets | sudare_core::MathKind::DisplayDollar
+                ) | sudare_core::NodeKind::Opaque(sudare_core::OpaqueReason::UnknownEnvironment)
+            )
+        });
+        self.formula_display = self.display || display_block.is_some();
+        self.formula_range = display_block
+            .and_then(|n| n.math_spans())
+            .map_or(range, |s| s.body);
         self.root = if self.backend == MathBackend::InHouse {
-            sudare_math::parse_range(&Snapshot::parse(source.clone()), range)
+            display_block
+                .map_or_else(
+                    || sudare_math::parse_range(&snapshot, range),
+                    |node| sudare_math::parse_document_node(&snapshot, node),
+                )
                 .and_then(|n| sudare_math::layout(&n, self.display))
                 .ok()
                 .map(Rc::new)
@@ -131,7 +154,7 @@ impl Focusable for SelectableMath {
 impl Render for SelectableMath {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let mut fonts = GlyphFonts::default();
-        let body = self.range.slice(&self.source).unwrap_or("");
+        let body = self.formula_range.slice(&self.source).unwrap_or("");
         let formula = if let Some(root) = &self.root {
             Some(Formula::from_boxes(
                 root,
@@ -145,7 +168,7 @@ impl Render for SelectableMath {
                 body,
                 self.font_size,
                 rgb(0x20252b).into(),
-                self.display,
+                self.formula_display,
                 window,
                 &mut fonts,
             )
@@ -216,7 +239,7 @@ impl Render for SelectableMath {
                 .h(content_height)
                 .p_3()
                 .text_sm()
-                .child(body.to_owned())
+                .child(self.range.slice(&self.source).unwrap_or("").to_owned())
                 .into_any_element()
         };
         div()
@@ -310,6 +333,38 @@ mod tests {
         });
         assert_eq!(events.borrow().len(), 1);
     }
+    #[gpui::test]
+    fn document_display_blocks_keep_wrappers_and_fallback_body(cx: &mut TestAppContext) {
+        let view =
+            cx.new(|cx| SelectableMath::new("x".into(), false, MathBackend::InHouse, 28., cx));
+        view.update(cx, |view, cx| {
+            let formula = r"\[\sum_{i=1}^n i\]";
+            let source = format!("日本語\n{formula}\n結び");
+            let start = source.find(formula).unwrap();
+            let range = SourceRange::new(start, start + formula.len());
+            view.set_document(source.clone(), range, cx);
+            assert!(view.formula_display);
+            assert!(view.root.is_some());
+            view.select_path(vec![], cx);
+            assert_eq!(view.selected_range(), Some(range));
+            assert_eq!(view.formula_range.slice(&source), Some(r"\sum_{i=1}^n i"));
+            let edit = view.request_replacement(r"$$x$$".into(), cx).unwrap();
+            assert_eq!(edit.range, range);
+            let mut changed = source;
+            edit.apply_to(&mut changed).unwrap();
+            assert_eq!(changed, "日本語\n$$x$$\n結び");
+            let unsupported = r"\[\sqrt[3]{x}\]";
+            view.set_document(
+                unsupported.into(),
+                SourceRange::new(0, unsupported.len()),
+                cx,
+            );
+            assert!(view.root.is_none());
+            assert_eq!(view.formula_range.slice(unsupported), Some(r"\sqrt[3]{x}"));
+            assert!(view.selected_range().is_none());
+        });
+    }
+
     #[gpui::test]
     fn tall_formula_canvas_and_absolute_clicks(cx: &mut TestAppContext) {
         let window = cx.open_window(size(px(480.), px(800.)), |_, cx| {

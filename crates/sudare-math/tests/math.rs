@@ -537,3 +537,109 @@ fn aligned_columns_share_relation_positions_and_hit_cells() {
         }
     }
 }
+
+#[test]
+fn display_blocks_reuse_core_ranges_and_force_display_style() {
+    for formula in [
+        r"\[\sum_{i=1}^n\frac{a}{b}\]",
+        r"$$\sum_{i=1}^n\frac{a}{b}$$",
+        r"\begin{equation}\sum_{i=1}^n\frac{a}{b}\end{equation}",
+        r"\begin{equation*}a=b\end{equation*}",
+        r"\begin{align}a&=b+c\\xyz&=d\end{align}",
+        r"\begin{align*}a&=\frac{\frac{a}{b}}{c}\\b&=d\end{align*}",
+        r"\begin{gather}a=b\\c=d\end{gather}",
+        r"\begin{gather*}a=b\\c=d\end{gather*}",
+        r"\begin{multline}a+b+c\\=d\\=e\end{multline}",
+        r"\begin{multline*}a+b+c\\=d\end{multline*}",
+        r"\begin{split}a&=b\\&=c\end{split}",
+        r"\begin{aligned}a&=b\\xyz&=c\end{aligned}",
+        r"\begin{alignedat}{2}a&=b&c&=d\\xy&=z&w&=v\end{alignedat}",
+        r"\begin{align}f(x)&=\begin{cases}x&x>0\\0&x\le0\end{cases}\\&=g(x)\end{align}",
+    ] {
+        let src = format!("日本語\n{formula}\n終わり");
+        let snapshot = Snapshot::parse(src.clone());
+        let start = src.find(formula).unwrap();
+        let range = SourceRange::new(start, start + formula.len());
+        let block = document_node(&snapshot, range).expect(formula);
+        let n = parse_document_node(&snapshot, block).unwrap();
+        partition(&n, &src);
+        assert_eq!(n.span, range);
+        assert_eq!(
+            n.leaves()
+                .iter()
+                .map(|r| r.slice(&src).unwrap())
+                .collect::<String>(),
+            formula
+        );
+        let b = layout(&n, false).unwrap();
+        boxes(&n, &b);
+        if formula.contains("\\sum") {
+            fn size2(b: &BoxNode) -> bool {
+                b.primitives.iter().any(|p| {
+                    matches!(
+                        p,
+                        Primitive::Glyph {
+                            character: '∑',
+                            font: "Size2-Regular",
+                            ..
+                        }
+                    )
+                }) || b.children.iter().any(size2)
+            }
+            assert!(size2(&b), "{formula}");
+        }
+    }
+}
+
+#[test]
+fn display_tags_metadata_alignment_and_selection() {
+    let src = r"\begin{align}a+b&=c\tag{A}\label{eq:a}\\x&=d\nonumber\notag\end{align}";
+    let n = parse(src).unwrap();
+    partition(&n, src);
+    let b = layout(&n, true).unwrap();
+    let env = &b.children[0];
+    let rows: Vec<_> = env
+        .children
+        .iter()
+        .filter(|c| c.kind == Kind::MatrixRow)
+        .collect();
+    let cell = rows[0]
+        .children
+        .iter()
+        .find(|c| c.kind == Kind::MatrixCell)
+        .unwrap();
+    let mut sel = Selection::from_path(&b, path_for(&b, cell.span).unwrap()).unwrap();
+    assert!(sel.grow(&b));
+    assert_eq!(sel.range(&b), Some(rows[0].span));
+    assert!(sel.grow(&b));
+    assert_eq!(sel.range(&b), Some(env.span));
+    let tagged = rows[0]
+        .children
+        .iter()
+        .find(|c| c.children.iter().any(|n| n.kind == Kind::Tag))
+        .unwrap();
+    let tag = tagged
+        .children
+        .iter()
+        .find(|c| c.kind == Kind::Tag)
+        .unwrap();
+    assert!(tag.rect.x >= tagged.rect.x + tagged.width);
+    assert!((tag.rect.x + tag.width - env.width).abs() < 1e-8);
+    let plain = layout(
+        &parse(r"\begin{align}a+b&=c\\x&=d\end{align}").unwrap(),
+        true,
+    )
+    .unwrap();
+    assert!(b.width > plain.width);
+    for src in [
+        r"\begin{equation}a\\b\end{equation}",
+        r"\begin{gather}a&b\end{gather}",
+        r"\begin{split}a&b&c\end{split}",
+        r"\begin{alignedat}{1}a&b&c\end{alignedat}",
+        r"\begin{align}x&=a\tag{1}\tag{2}\end{align}",
+        r"\begin{align}x&=\unknown\end{align}",
+        r"\begin{align}x&={a\tag{1}}\end{align}",
+    ] {
+        assert!(parse(src).and_then(|n| layout(&n, true)).is_err(), "{src}");
+    }
+}
